@@ -2,7 +2,9 @@
 
 The sums are checked against a per-draw ``pandas`` ``groupby`` on a long table, and the quantiles against
 ``np.quantile``. The scores of :func:`level_scores` are checked against a hand computation on a two-series toy panel.
-The last test feeds the dataset ``SSP.predict`` returns straight into :func:`aggregate_draws`.
+The draws reordered by :func:`reorder_draws` are checked to keep each series' values and take a correlated template's
+ranks, so the total spreads and scores as the template's dependence implies. The last test feeds the dataset
+``SSP.predict`` returns straight into :func:`aggregate_draws`.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from bunobee import Hierarchy, Level, aggregate_draws, draw_quantiles, level_scores
+from bunobee import Hierarchy, Level, aggregate_draws, draw_quantiles, level_scores, reorder_draws
 from bunobee.models.ssp import SSP
 
 N_SAMPLE, N_TIME = 7, 5
@@ -253,6 +255,108 @@ class TestLevelScores:
             level_scores(draws, actual, hierarchy, history=np.ones((4, 3)))
         with pytest.raises(ValueError, match="the actuals must have the draws' dims"):
             level_scores(xr.DataArray(draws, dims=("sample", "time", "series")), xr.DataArray(actual), hierarchy)
+
+
+def _correlated_panel(rng: np.random.Generator, shape: tuple[int, ...], rho: float) -> np.ndarray:
+    """Standard normal values of shape ``(..., series)`` whose series have correlation ``rho`` within a row."""
+    common = rng.normal(size=(*shape[:-1], 1))
+    return np.sqrt(rho) * common + np.sqrt(1.0 - rho) * rng.normal(size=shape)
+
+
+class TestReorderDraws:
+    """The Schaake shuffle: each series' draws keep their values and take the template's ranks across the samples."""
+
+    N_SAMPLE, N_TIME, N_SERIES, RHO = 4000, 3, 10, 0.6
+
+    @pytest.fixture
+    def panel(self) -> tuple[np.ndarray, np.ndarray]:
+        """Independent standard normal draws, and a template of past windows whose series have correlation 0.6."""
+        rng = np.random.default_rng(3)
+        shape = (self.N_SAMPLE, self.N_TIME, self.N_SERIES)
+        return rng.normal(size=shape), _correlated_panel(rng, shape, self.RHO)
+
+    def test_each_series_keeps_its_draws(self, panel):
+        draws, template = panel
+        out = reorder_draws(draws, template)
+        assert out.shape == draws.shape
+        np.testing.assert_array_equal(np.sort(out, axis=0), np.sort(draws, axis=0))
+
+    def test_draws_take_the_ranks_of_the_template(self, panel):
+        draws, template = panel
+        out = reorder_draws(draws, template)
+        ranks = np.argsort(np.argsort(out, axis=0), axis=0)
+        np.testing.assert_array_equal(ranks, np.argsort(np.argsort(template, axis=0), axis=0))
+
+    def test_the_total_spreads_as_the_template_does(self, panel):
+        draws, template = panel
+        # The total of n unit-variance series with correlation rho has sd sqrt(n + n (n - 1) rho): 8 here, against
+        # sqrt(10) for independent draws.
+        expected = np.sqrt(self.N_SERIES + self.N_SERIES * (self.N_SERIES - 1) * self.RHO)
+        before = draws.sum(axis=-1).std(axis=0)
+        after = reorder_draws(draws, template).sum(axis=-1).std(axis=0)
+        np.testing.assert_allclose(before, np.sqrt(self.N_SERIES), rtol=0.05)
+        np.testing.assert_allclose(after, template.sum(axis=-1).std(axis=0), rtol=0.05)
+        np.testing.assert_allclose(after, expected, rtol=0.05)
+
+    def test_level_scores_change_only_at_the_aggregate_levels(self):
+        rng = np.random.default_rng(4)
+        n_sample, n_time, n_series = 1000, 60, 8
+        meta = pd.DataFrame({"store_id": np.arange(n_series) % 2, "item_id": np.arange(n_series)})
+        hierarchy = Hierarchy.from_frame(meta, {"total": [], "store": ["store_id"], "item": ["item_id"]})
+        draws = rng.normal(size=(n_sample, n_time, n_series))
+        template = _correlated_panel(rng, draws.shape, self.RHO)
+        actual = _correlated_panel(rng, (n_time, n_series), self.RHO)
+
+        before = level_scores(draws, actual, hierarchy)
+        after = level_scores(reorder_draws(draws, template), actual, hierarchy)
+        xr.testing.assert_allclose(before.sel(level="item"), after.sel(level="item"))
+        for name in ["total", "store"]:
+            assert not np.allclose(before["pinball"].sel(level=name), after["pinball"].sel(level=name))
+        # Independent draws make the total's 95% interval far too narrow for correlated actuals; reordered, it covers.
+        assert before["coverage"].sel(level="total", interval=0.95) < 0.75
+        assert after["coverage"].sel(level="total", interval=0.95) >= 0.85
+
+    def test_ties_in_the_template_are_broken_at_random_by_the_seed(self):
+        draws = np.arange(200.0).reshape(100, 1, 2)
+        template = np.zeros_like(draws)
+        first = reorder_draws(draws, template, seed=1)
+        np.testing.assert_array_equal(first, reorder_draws(draws, template, seed=1))
+        assert not np.array_equal(first, reorder_draws(draws, template, seed=2))
+        # Tied windows put the two series in independent orders, not the same one.
+        assert abs(np.corrcoef(first[:, 0, 0], first[:, 0, 1])[0, 1]) < 0.3
+
+    def test_data_array_and_dataset_inputs_reorder_as_the_array(self, panel):
+        draws, template = panel
+        draws, template = draws[:50], template[:50]
+        expected = reorder_draws(draws, template, seed=5)
+        dims = ("sample", "time", "series")
+        coords = {"sample": np.arange(50), "series": list("abcdefghij"), "fit_seed": ("sample", np.repeat([0, 1], 25))}
+        da = xr.DataArray(draws, dims=dims, coords=coords, name="forecast_samples")
+        given = da.transpose("series", "sample", "time")
+
+        out = reorder_draws(given, xr.DataArray(template, dims=dims).transpose("time", "series", "sample"), seed=5)
+        assert out.dims == given.dims and "fit_seed" not in out.coords
+        assert list(out["series"].values) == list("abcdefghij")
+        np.testing.assert_array_equal(out.transpose(*dims).values, expected)
+        np.testing.assert_array_equal(reorder_draws(given, template, seed=5).transpose(*dims).values, expected)
+
+        ds = xr.Dataset({"forecast_samples": da, "other": ("time", np.arange(3.0))})
+        out = reorder_draws(ds, template, seed=5)
+        assert isinstance(out, xr.Dataset) and "fit_seed" not in out.coords and "other" in out
+        np.testing.assert_array_equal(out["forecast_samples"].values, expected)
+
+    def test_bad_inputs(self, panel):
+        draws, template = panel
+        with pytest.raises(ValueError, match="the template must have the draws' shape"):
+            reorder_draws(draws, template[:-1])
+        with pytest.raises(ValueError, match="the template must be finite"):
+            reorder_draws(draws[:2], np.full(draws[:2].shape, np.nan))
+        with pytest.raises(ValueError, match="the template must have the draws' dims"):
+            reorder_draws(xr.DataArray(draws, dims=("sample", "time", "series")), xr.DataArray(template))
+        with pytest.raises(ValueError, match="no 'sample' dim"):
+            reorder_draws(xr.DataArray(draws, dims=("draw", "time", "series")), template)
+        with pytest.raises(KeyError, match="forecast_samples"):
+            reorder_draws(xr.Dataset(), template)
 
 
 def _ssp_panel(meta: pd.DataFrame, n_steps: int, horizon: int) -> tuple[np.ndarray, np.ndarray, xr.Dataset]:
