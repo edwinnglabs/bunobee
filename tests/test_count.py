@@ -3,11 +3,15 @@
 A synthetic panel of negative binomial counts, with a constant level per series and a weekday pattern shared by the
 series of a group, is fitted once by SVI: the fit must recover both. The forecast must be counts laid out ``(sample,
 time, series)`` that ``aggregate_draws`` and ``draw_quantiles`` take as they are. A smaller panel runs every component
-at once, as Orduz's M5 model does, with a short MAP fit. The full M5 check against the previous benchmark (WSPL
-within 0.0002 of 0.16302) runs outside this repository.
+at once, as Orduz's M5 model does, with a short MAP fit. A panel whose level moves with its group's walk checks
+``BlockWalk(pool_by=)``: it recovers the shared scale and keeps the total's intervals near their nominal coverage,
+and a slow test reports the coverage by level on the M5 aggregate panel with and without it. The full M5 check
+against the previous benchmark (WSPL within 0.0002 of 0.16302) runs outside this repository.
 """
 
 from __future__ import annotations
+
+import logging
 
 import numpy as np
 import optax
@@ -16,6 +20,7 @@ import pytest
 import xarray as xr
 
 from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
+from bunobee.hierarchy import M5_INTERVALS
 from bunobee.models.base import NotFittedError
 from bunobee.models.count import (
     DEFAULT_STEPS,
@@ -35,6 +40,8 @@ from bunobee.models.count import (
 )
 from bunobee.models.inference import MAP, NUTS, SVI
 from bunobee.models.obs import NegBin2, Normal, Poisson
+
+logger = logging.getLogger(__name__)
 
 N_GROUPS, PER_GROUP, N_OBS, FUTURE = 4, 10, 280, 14
 N_SERIES = N_GROUPS * PER_GROUP
@@ -175,6 +182,183 @@ def test_forecast_spreads_out_over_the_blocks_of_the_horizon():
     assert (spread[50] > spread[5]).all()
     # The first block carries one step and the second two, so the walk's variance doubles.
     assert spread[50].mean() / spread[5].mean() > 1.2
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A walk shared by the series of a group
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+class TestPooledWalk:
+    """A panel whose level moves mostly with its group's walk, fitted with and without ``BlockWalk(pool_by=)``.
+
+    The actuals of the forecast are ``REPS`` draws of the simulated process past the origin, so the coverage of the
+    forecast intervals is their expected coverage rather than that of one realisation of the walk.
+    """
+
+    N_GROUPS, PER_GROUP, BLOCK, N_BLOCKS, FUTURE, REPS = 6, 8, 14, 10, 28, 200
+    GROUP_SCALE, SERIES_SCALE = 0.25, 0.03
+
+    @classmethod
+    def _hierarchy(cls) -> Hierarchy:
+        meta = pd.DataFrame({"group": np.arange(cls.N_GROUPS * cls.PER_GROUP) % cls.N_GROUPS})
+        return Hierarchy.from_frame(meta, {"total": [], "group": ["group"]})
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def panel(cls) -> dict:
+        rng = np.random.default_rng(0)
+        n_series = cls.N_GROUPS * cls.PER_GROUP
+        group = cls._hierarchy()["group"].group_idx
+
+        def walk(n_blocks: int, n: int, scale: float, size: tuple[int, ...] = ()) -> np.ndarray:
+            return rng.normal(0.0, scale, (*size, n_blocks, n)).cumsum(-2)
+
+        # The walk over the training blocks, zero on the last; the log level is the anchor there.
+        train = walk(cls.N_BLOCKS - 1, cls.N_GROUPS, cls.GROUP_SCALE)[:, group]
+        train = train + walk(cls.N_BLOCKS - 1, n_series, cls.SERIES_SCALE)
+        train = np.concatenate([np.zeros((1, n_series)), train]) - train[-1]
+        level = np.log(rng.uniform(20.0, 60.0, n_series))
+        y = rng.poisson(np.exp(level + np.repeat(train, cls.BLOCK, axis=0))).astype(float)
+        # The walk over the forecast blocks, from the origin's 0, in REPS futures.
+        n_future = -(-cls.FUTURE // cls.BLOCK)
+        future = walk(n_future, cls.N_GROUPS, cls.GROUP_SCALE, (cls.REPS,))[..., group]
+        future = future + walk(n_future, n_series, cls.SERIES_SCALE, (cls.REPS,))
+        future = np.repeat(future, cls.BLOCK, axis=1)[:, : cls.FUTURE]
+        return {"y": y, "y_future": rng.poisson(np.exp(level + future)).astype(float)}
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def fits(cls, panel) -> dict:
+        fits = {}
+        for pool_by in (None, "group"):
+            model = HierarchicalCount(
+                level=Level(walk=BlockWalk(block=cls.BLOCK, n_blocks=cls.N_BLOCKS, pool_by=pool_by)),
+                obs=Poisson(),
+                hierarchy=cls._hierarchy(),
+                inference=SVI(steps=1500, num_draws=200),
+            )
+            fits[pool_by] = model.fit(panel["y"], seed=0)
+        return fits
+
+    def _coverage(self, model, panel) -> xr.DataArray:
+        draws = model.predict(horizon=self.FUTURE, num_draws=400, seed=1)["forecast_samples"].values
+        draws = np.broadcast_to(draws[:, None], (draws.shape[0], self.REPS, *draws.shape[1:]))
+        return level_scores(draws, panel["y_future"], self._hierarchy())["coverage"]
+
+    def test_recovers_the_shared_scale(self, fits):
+        idata = fits["group"].idata_
+        assert float(idata["level/group_walk_scale"].mean()) == pytest.approx(self.GROUP_SCALE, rel=0.25)
+        # The series' own walk is left with the little the group's does not explain.
+        assert float(idata["level/walk_scale"].mean()) < 0.1
+        assert idata["level/group_walk/step"].shape[2:] == (self.N_BLOCKS - 1, self.N_GROUPS)
+
+    def test_total_coverage_is_closer_to_nominal(self, fits, panel):
+        nominal = xr.DataArray(list(M5_INTERVALS), coords={"interval": list(M5_INTERVALS)})
+        error = {
+            pool_by: np.abs(self._coverage(model, panel).sel(level="total") - nominal)
+            for pool_by, model in fits.items()
+        }
+        # Summed over the series, independent walks average out and the total's intervals are far too narrow.
+        assert (error["group"] < error[None]).all()
+        assert float(error["group"].max()) < 0.1
+        assert float(error[None].sel(interval=0.95)) > 0.2
+
+    def test_the_series_of_a_group_share_the_future_walk(self, fits):
+        model = fits["group"]
+        draws = np.log1p(model.predict(horizon=self.FUTURE, num_draws=400, seed=2)["forecast_samples"].values)
+        level = draws.mean(axis=1)  # (sample, series), the mean log count of each draw over the horizon
+        corr = np.corrcoef(level.T)
+        group = self._hierarchy()["group"].group_idx
+        same = group[:, None] == group[None, :]
+        off_diagonal = ~np.eye(len(group), dtype=bool)
+        assert corr[same & off_diagonal].mean() > 0.5
+        assert abs(corr[~same].mean()) < 0.1
+
+    def test_pool_by_none_keeps_the_sites_and_draws(self):
+        rng = np.random.default_rng(5)
+        y = rng.poisson(5.0, (84, 8)).astype(float)
+        hierarchy = _hierarchy(8, 2)
+
+        def fit(walk: BlockWalk) -> HierarchicalCount:
+            model = HierarchicalCount(
+                level=Level(walk=walk), hierarchy=hierarchy, inference=SVI(steps=100, num_draws=20)
+            )
+            return model.fit(y, seed=0)
+
+        default = fit(BlockWalk(block=14, n_blocks=4, scale_by="group"))
+        unpooled = fit(BlockWalk(block=14, n_blocks=4, scale_by="group", pool_by=None))
+        assert set(default.idata_.data_vars) == {
+            "level/intercept_scale",
+            "level/intercept",
+            "level/walk_scale",
+            "level/walk/step",
+            "obs/log_concentration",
+            "obs/concentration",
+        }
+        xr.testing.assert_identical(default.idata_, unpooled.idata_)
+        np.testing.assert_array_equal(
+            default.predict(horizon=30, num_draws=20, seed=2)["forecast_samples"].values,
+            unpooled.predict(horizon=30, num_draws=20, seed=2)["forecast_samples"].values,
+        )
+
+        pooled = fit(BlockWalk(block=14, n_blocks=4, scale_by="group", pool_by="store"))
+        added = set(pooled.idata_.data_vars) - set(default.idata_.data_vars)
+        assert added == {"level/group_walk_scale", "level/group_walk/step"}
+        assert pooled.idata_["level/group_walk/step"].shape[2:] == (3, 2)
+
+    def test_pool_by_needs_the_hierarchy(self):
+        y = np.random.default_rng(6).poisson(3.0, (28, 4)).astype(float)
+        with pytest.raises(ValueError, match="no hierarchy"):
+            _small(level=Level(walk=BlockWalk(block=7, n_blocks=2, pool_by="group"))).fit(y)
+
+    def test_a_single_training_block_still_forecasts_the_shared_walk(self):
+        y = np.random.default_rng(7).poisson(3.0, (14, 6)).astype(float)
+        walk = BlockWalk(block=14, n_blocks=1, scale_by="group", pool_by="group")
+        model = _small(level=Level(walk=walk), hierarchy=_hierarchy(6, 2))
+        forecast = model.fit(y).predict(horizon=20, num_draws=10)
+        assert forecast["forecast_samples"].shape == (10, 20, 6)
+        assert "level/group_walk/step" not in model.idata_
+
+
+@pytest.mark.slow
+def test_m5_aggregate_coverage_by_level_with_and_without_the_pooled_walk(caplog):
+    """Report the coverage of every level of the M5 aggregate panel, with the walk per series and pooled by state.
+
+    The nine state x category series are fitted on their first 728 days and scored on the last 28; ``TOTAL`` is left
+    out, as it is their sum.
+    """
+    from bunobee.datasets import load_m5_aggregate
+
+    frame = load_m5_aggregate()
+    sales = frame[frame["series_id"] != "TOTAL"].pivot(index="date", columns="series_id", values="sales")
+    state, cat = zip(*(series_id.split("_") for series_id in sales.columns), strict=True)
+    hierarchy = Hierarchy.from_frame(
+        pd.DataFrame({"state": state, "cat": cat}),
+        {"total": [], "state": ["state"], "cat": ["cat"], "series": ["state", "cat"]},
+    )
+    y, weekday = sales.to_numpy(dtype=float), sales.index.dayofweek.to_numpy()
+    n_obs = 728
+
+    coverage = {}
+    for pool_by in (None, "state"):
+        model = HierarchicalCount(
+            level=Level(walk=BlockWalk(block=28, n_blocks=26, pool_by=pool_by)),
+            components=[Seasonal(7, index="weekday")],
+            hierarchy=hierarchy,
+            inference=SVI(steps=2000, num_draws=200),
+        ).fit(y[:n_obs], {"weekday": weekday[:n_obs]}, seed=0)
+        forecast = model.predict({"weekday": weekday[n_obs:]}, num_draws=400, seed=1)
+        coverage[pool_by] = level_scores(forecast, y[n_obs:], hierarchy, history=y[:n_obs])["coverage"]
+
+    table = pd.concat({str(pool_by): cov.to_pandas() for pool_by, cov in coverage.items()}, names=["pool_by"])
+    with caplog.at_level(logging.INFO, logger=__name__):
+        logger.info("coverage by level of the M5 aggregate panel, walk per series and pooled by state:\n%s", table)
+    assert "pool_by" in caplog.text
+    assert table.notna().all().all() and ((table >= 0) & (table <= 1)).all().all()
+    nominal = xr.DataArray(list(M5_INTERVALS), coords={"interval": list(M5_INTERVALS)})
+    total_error = {pool_by: float(np.abs(cov.sel(level="total") - nominal).mean()) for pool_by, cov in coverage.items()}
+    assert total_error["state"] <= total_error[None]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -343,6 +527,7 @@ class TestConfiguration:
             (lambda: Events(n_events=0), "n_events"),
             (lambda: GroupShocks(None), "by"),
             (lambda: BlockWalk(block=0), "block"),
+            (lambda: BlockWalk(pool_scale=0.0), "pool_scale"),
             (lambda: Level(scale=0.0), "scale"),
             (lambda: Regressor("x", scale=-1.0), "scale"),
         ],

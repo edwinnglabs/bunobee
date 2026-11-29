@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `BlockWalk(pool_by=, pool_scale=)` lets the level walk of `HierarchicalCount` be shared by the groups of a
+  hierarchy level (#194). The walk of series `i` is then the walk of its group plus its own, each zero on the last
+  training block and with its own `HalfNormal` step scale. The shared walk moves the group's series together in
+  training and over the forecast, one step per block of the horizon, so its uncertainty survives the sum up the
+  hierarchy. Its sites are `"<name>/group_walk_scale"`, `"<name>/group_walk/step"` and, forecasting,
+  `"<name>/group_walk/future"`. On a panel whose level moves with its group, the total's intervals cover close to
+  their nominal rate with it and far below without. `pool_by=None`, the default, keeps the sites and draws of the
+  walk per series.
 - `bunobee.level_scores(draws, actual, hierarchy, quantiles, intervals=, history=, weights=)` scores forecast draws
   at every level of a `Hierarchy` (#192). It takes the `(sample, time, series)` draws of `SSP.predict`, `DLT.predict`
   and `HierarchicalCount.predict` as they are, sums them and the actuals up each level, and returns an `xr.Dataset`
