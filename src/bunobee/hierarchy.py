@@ -7,7 +7,8 @@ model's draws carry between series, which summing the bottom-level quantiles wou
 A :class:`Hierarchy` holds named :class:`Level` s, each a series → group index and the group labels, and is built
 from a per-series table with :meth:`Hierarchy.from_frame`. :func:`aggregate_draws` sums ``(sample, time, series)``
 draws, an array or the dataset ``SSP.predict`` returns, to ``(sample, time, group)``; :func:`draw_quantiles` takes
-quantiles over ``sample``.
+quantiles over ``sample``. :func:`level_scores` scores the draws against the actuals at every level: the pinball loss
+of each quantile, optionally scaled and weighted as in M5's WSPL, and the coverage of each central interval.
 """
 
 from __future__ import annotations
@@ -25,6 +26,11 @@ SERIES_DIM = "series"
 GROUP_DIM = "group"
 DRAWS_VAR = "forecast_samples"
 TOTAL_LABEL = "total"
+LEVEL_DIM = "level"
+QUANTILE_DIM = "quantile"
+INTERVAL_DIM = "interval"
+M5_QUANTILES = (0.005, 0.025, 0.165, 0.25, 0.5, 0.75, 0.835, 0.975, 0.995)
+M5_INTERVALS = (0.5, 0.67, 0.95, 0.99)
 
 
 @dataclass(frozen=True, eq=False)
@@ -251,3 +257,173 @@ def draw_quantiles(
             raise ValueError(f"the draws have no {SAMPLE_DIM!r} dim; their dims are {draws.dims}")
         return draws.quantile(quantiles, dim=SAMPLE_DIM)
     return np.quantile(np.asarray(draws), quantiles, axis=0)
+
+
+def level_scores(
+    draws: np.ndarray | xr.DataArray | xr.Dataset,
+    actual: np.ndarray | xr.DataArray,
+    hierarchy: Hierarchy,
+    quantiles: Sequence[float] = M5_QUANTILES,
+    *,
+    intervals: Sequence[float] = M5_INTERVALS,
+    history: np.ndarray | xr.DataArray | None = None,
+    weights: np.ndarray | None = None,
+) -> xr.Dataset:
+    """Score bottom-level forecast draws at every level of a hierarchy, by pinball loss and interval coverage.
+
+    At each level the draws and the actuals are summed over the groups (:func:`aggregate_draws`) and the quantiles are
+    taken over the draws (:func:`draw_quantiles`). For a quantile level ``q``, the pinball loss of a quantile ``Q``
+    and an actual ``y`` is ``q * (y - Q)`` when ``y >= Q`` and ``(1 - q) * (Q - y)`` otherwise; a group's loss is its
+    mean over the forecast steps, divided by the group's naive scale when ``history`` is given. The level's score is
+    the weighted mean of its groups' losses, by ``weights`` summed to the groups, or the plain mean. With ``history``
+    and ``weights`` (e.g. each series' dollar sales over the last 28 days), this is M5's scaled pinball loss: the mean
+    over ``quantile`` is a level's WSPL, and the mean over both dims is M5's WSPL.
+
+    The coverage of a central interval ``c`` is the fraction of the (step, group) cells of a level whose actual lies
+    in ``[Q((1 - c) / 2), Q((1 + c) / 2)]``, ends included; it is not weighted.
+
+    Parameters
+    ----------
+    draws : np.ndarray | xr.DataArray | xr.Dataset
+        Bottom-level draws: an array of shape ``(sample, time, series)`` (any shape between ``sample`` and
+        ``series``), a ``DataArray`` with ``sample`` and ``series`` dims, or a dataset holding ``forecast_samples``, as
+        ``SSP.predict``, ``DLT.predict`` and ``HierarchicalCount.predict`` return. The series are in the order of the
+        rows ``hierarchy`` was built from.
+    actual : np.ndarray | xr.DataArray
+        The actuals of the bottom series over the forecast steps: the draws' shape without ``sample``, e.g.
+        ``(time, series)``, or a ``DataArray`` with the same dims as the draws but ``sample``. Steps are matched by
+        position, not by their coordinate labels.
+    hierarchy : Hierarchy
+        Groups of the bottom series. Every level is scored, in the hierarchy's order.
+    quantiles : Sequence[float]
+        Quantile levels in ``[0, 1]`` to score by pinball loss, by default M5's nine.
+    intervals : Sequence[float]
+        Widths in ``[0, 1]`` of the central intervals to score by coverage, by default M5's ``0.5, 0.67, 0.95,
+        0.99``.
+    history : np.ndarray | xr.DataArray | None
+        In-sample actuals of the bottom series, ``(n_history, series)``, before the forecast steps. When given, each
+        group's loss is divided by the mean absolute one-step change of its summed history, counted from its first
+        nonzero value, as in M5. ``None``, the default, leaves the loss unscaled.
+    weights : np.ndarray | None
+        Non-negative weight of each bottom series, ``(series,)``. A group's weight is the sum of its series'
+        weights, normalised to sum to one over the level. ``None``, the default, weighs a level's groups equally.
+
+    Returns
+    -------
+    xr.Dataset
+        ``pinball`` with dims ``(level, quantile)`` and ``coverage`` with dims ``(level, interval)``: one row per
+        level and quantile or interval. ``ds["pinball"].to_pandas()`` gives a level × quantile table. The attrs
+        ``scaled`` and ``weighted`` record whether ``history`` and ``weights`` were given.
+    """
+    draws, actual = _draws_and_actual(draws, actual)
+    n_series = hierarchy.n_series
+    if draws.shape[-1] != n_series:
+        raise ValueError(f"expected a last axis of {n_series} series, got draws of shape {draws.shape}")
+    quantiles = _probabilities(quantiles, "quantiles")
+    intervals = _probabilities(intervals, "intervals")
+    if history is not None:
+        history = _history(history, n_series)
+    if weights is not None:
+        weights = np.asarray(weights, dtype=np.float64)
+        if weights.shape != (n_series,) or not np.isfinite(weights).all() or (weights < 0).any():
+            raise ValueError(f"weights must be finite and non-negative with shape {(n_series,)}, got {weights.shape}")
+
+    n_quantiles, n_intervals = len(quantiles), len(intervals)
+    probs = np.concatenate([quantiles, (1.0 - intervals) / 2.0, (1.0 + intervals) / 2.0])
+    taus = quantiles.reshape(-1, *([1] * actual.ndim))
+    pinball = np.empty((len(hierarchy), n_quantiles))
+    coverage = np.empty((len(hierarchy), n_intervals))
+    for i, level in enumerate(hierarchy):
+        truth = level.aggregate(actual)
+        q = np.quantile(level.aggregate(draws), probs, axis=0)
+        error = truth - q[:n_quantiles]
+        loss = np.maximum(taus * error, (taus - 1.0) * error).reshape(n_quantiles, -1, level.n_groups).mean(axis=1)
+        if history is not None:
+            loss = loss / _naive_scale(level, history)
+        pinball[i] = loss @ _group_weights(level, weights)
+        lower, upper = q[n_quantiles : n_quantiles + n_intervals], q[n_quantiles + n_intervals :]
+        coverage[i] = ((lower <= truth) & (truth <= upper)).reshape(n_intervals, -1).mean(axis=1)
+
+    return xr.Dataset(
+        {"pinball": ((LEVEL_DIM, QUANTILE_DIM), pinball), "coverage": ((LEVEL_DIM, INTERVAL_DIM), coverage)},
+        coords={LEVEL_DIM: hierarchy.names, QUANTILE_DIM: quantiles, INTERVAL_DIM: intervals},
+        attrs={"scaled": history is not None, "weighted": weights is not None},
+    )
+
+
+def _draws_and_actual(
+    draws: np.ndarray | xr.DataArray | xr.Dataset, actual: np.ndarray | xr.DataArray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(sample, ..., series)`` draws and ``(..., series)`` actuals as float64 arrays, with matching shapes."""
+    if isinstance(draws, xr.Dataset):
+        if DRAWS_VAR not in draws:
+            raise KeyError(f"the dataset has no {DRAWS_VAR!r} variable; its variables are {list(draws.data_vars)}")
+        draws = draws[DRAWS_VAR]
+    if isinstance(draws, xr.DataArray):
+        missing = [dim for dim in (SAMPLE_DIM, SERIES_DIM) if dim not in draws.dims]
+        if missing:
+            raise ValueError(f"the draws have no {missing} dims; their dims are {draws.dims}")
+        draws = draws.transpose(SAMPLE_DIM, ..., SERIES_DIM)
+        if isinstance(actual, xr.DataArray):
+            dims = draws.dims[1:]
+            if set(actual.dims) != set(dims):
+                raise ValueError(f"the actuals must have the draws' dims but {SAMPLE_DIM!r}, {dims}; got {actual.dims}")
+            actual = actual.transpose(*dims)
+        draws = draws.values
+    elif isinstance(actual, xr.DataArray):
+        actual = actual.transpose(..., SERIES_DIM) if SERIES_DIM in actual.dims else actual
+    draws = np.asarray(draws, dtype=np.float64)
+    actual = np.asarray(actual, dtype=np.float64)
+    if draws.ndim < 2:
+        raise ValueError(f"the draws need a sample and a series axis, got shape {draws.shape}")
+    if actual.shape != draws.shape[1:]:
+        raise ValueError(
+            f"the actuals must have the draws' shape without the sample axis, {draws.shape[1:]}; " f"got {actual.shape}"
+        )
+    if not np.isfinite(actual).all():
+        raise ValueError("the actuals must be finite")
+    return draws, actual
+
+
+def _probabilities(values: float | Sequence[float], name: str) -> np.ndarray:
+    """``values`` as a 1-D float64 array, each in ``[0, 1]``."""
+    values = np.atleast_1d(np.asarray(values, dtype=np.float64))
+    if values.ndim != 1 or not ((values >= 0.0) & (values <= 1.0)).all():
+        raise ValueError(f"{name} must be a sequence of levels in [0, 1], got {values.tolist()}")
+    return values
+
+
+def _history(history: np.ndarray | xr.DataArray, n_series: int) -> np.ndarray:
+    """The in-sample actuals as a finite ``(n_history, n_series)`` float64 array."""
+    if isinstance(history, xr.DataArray) and SERIES_DIM in history.dims:
+        history = history.transpose(..., SERIES_DIM)
+    history = np.asarray(history, dtype=np.float64)
+    if history.ndim != 2 or history.shape[1] != n_series or len(history) < 2:
+        raise ValueError(f"history must have shape (n_history >= 2, {n_series}), got {history.shape}")
+    if not np.isfinite(history).all():
+        raise ValueError("history must be finite")
+    return history
+
+
+def _naive_scale(level: Level, history: np.ndarray) -> np.ndarray:
+    """Mean absolute one-step change of each group's summed history from its first nonzero value, as in M5."""
+    sums = level.aggregate(history)
+    first = np.argmax(sums != 0.0, axis=0)
+    counted = np.arange(1, len(sums))[:, None] > first[None, :]
+    n_counted = counted.sum(axis=0)
+    scale = (np.abs(np.diff(sums, axis=0)) * counted).sum(axis=0) / np.maximum(n_counted, 1)
+    flat = (scale <= 0.0) | (n_counted == 0)
+    if flat.any():
+        labels = list(level.labels[np.flatnonzero(flat)[:5]])
+        raise ValueError(f"level {level.name!r}: the history of groups {labels} never changes, so it cannot scale them")
+    return scale
+
+
+def _group_weights(level: Level, weights: np.ndarray | None) -> np.ndarray:
+    """Each group's share of ``weights``, summed over its series; equal shares when ``weights`` is ``None``."""
+    if weights is None:
+        return np.full(level.n_groups, 1.0 / level.n_groups)
+    totals = level.aggregate(weights)
+    if totals.sum() <= 0.0:
+        raise ValueError(f"level {level.name!r}: the weights sum to zero")
+    return totals / totals.sum()

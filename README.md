@@ -267,7 +267,7 @@ series cannot sell. `predict` returns `(sample, time, series)` count draws that 
 import numpy as np
 import pandas as pd
 
-from bunobee import Hierarchy, aggregate_draws, draw_quantiles
+from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
 from bunobee.models.count import BlockWalk, GroupShocks, HierarchicalCount, Level, Regressor, Seasonal
 from bunobee.models.inference import SVI
 
@@ -287,6 +287,17 @@ model = HierarchicalCount(
 model.fit(y, {"snap": snap[:n_obs]})
 forecast = model.predict({"snap": snap[n_obs:]}, num_draws=200)  # forecast_samples (200, 28, 60)
 store_quantiles = draw_quantiles(aggregate_draws(forecast, hierarchy, "store"), [0.05, 0.5, 0.95])
+```
+
+`level_scores` scores the draws against the actuals at every level of the hierarchy: the pinball loss of each
+quantile, and the coverage of each central interval, by default M5's nine quantiles and four intervals. With the
+in-sample actuals as `history` and a weight per series (e.g. its dollar sales), the pinball loss is M5's scaled and
+weighted one, so `scores["pinball"].mean("quantile")` is the WSPL of each level.
+
+```python
+y_future = rng.poisson(4.0, size=(horizon, n_series))  # the actuals over the forecast days
+scores = level_scores(forecast, y_future, hierarchy, history=y)  # pinball (level, quantile), coverage (level, interval)
+scores["coverage"].to_pandas()  # one row per level, one column per interval
 ```
 
 The other terms are `DayOfMonth`, `Events` and `Fourier`. `pool_by=None`, the default, gives each series its own

@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.level_scores(draws, actual, hierarchy, quantiles, intervals=, history=, weights=)` scores forecast draws
+  at every level of a `Hierarchy` (#192). It takes the `(sample, time, series)` draws of `SSP.predict`, `DLT.predict`
+  and `HierarchicalCount.predict` as they are, sums them and the actuals up each level, and returns an `xr.Dataset`
+  with `pinball` `(level, quantile)`, the pinball loss of each quantile averaged over the steps and groups, and
+  `coverage` `(level, interval)`, the fraction of actuals inside each central interval. `history`, the in-sample
+  actuals, scales each group's loss by its mean absolute one-step change from its first nonzero value, and `weights`,
+  one per series, weighs the groups by their summed weight, as in M5's WSPL. The defaults are M5's nine quantiles and
+  its 50%, 67%, 95% and 99% intervals.
 - `SSP(filter=FilterSpec(...))` fits with a filter of your own without editing the global `FILTERS` (#175). The
   filter's call is written down as the `SspFilter` protocol. The optional `FilterSpec.forecast`, an `SspForecast`,
   replaces `forecast_ssp` in `SSP.predict`, so a filter with other state dynamics or another observation model is
