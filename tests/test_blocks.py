@@ -3,6 +3,8 @@
 Each block is traced under a fixed seed and its output checked against the sites it sampled: the walk against its
 steps, the effects and shocks against their zero-sum draws and their groups. ``origin_level`` is checked against
 values worked out by hand on a toy panel, which are also what wunkui's ``recent_level`` returns on it.
+``stockout_gate`` must flag the stock-outs injected into a synthetic panel and leave the zeros of its intermittent
+series in.
 """
 
 from __future__ import annotations
@@ -20,7 +22,15 @@ from numpyro.infer.autoguide import AutoNormal
 from numpyro.optim import optax_to_numpyro
 
 from bunobee import Hierarchy
-from bunobee.models.blocks import Horizon, block_index, block_walk, group_shocks, origin_level, pooled_effect
+from bunobee.models.blocks import (
+    Horizon,
+    block_index,
+    block_walk,
+    group_shocks,
+    origin_level,
+    pooled_effect,
+    stockout_gate,
+)
 
 GROUPS = np.array([0, 1, 0, 2, 1])  # five series in three groups
 N_SERIES = GROUPS.size
@@ -295,6 +305,78 @@ def test_origin_level_with_fallbacks():
 
     with pytest.raises(ValueError, match="same shape"):
         origin_level(y, gate[:, :2])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# stockout_gate
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def test_stockout_gate_flags_injected_runs_and_leaves_intermittent_zeros():
+    rng = np.random.default_rng(0)
+    n_obs, n_regular, n_intermittent = 280, 20, 20
+    rates = np.r_[rng.uniform(2.0, 10.0, n_regular), rng.uniform(0.1, 0.6, n_intermittent)]
+    y = rng.poisson(rates, (n_obs, rates.size)).astype(float)
+    injected = np.zeros(y.shape, dtype=bool)
+    for i in range(n_regular):  # two stock-outs of 5 to 21 days in each regular series
+        for _ in range(2):
+            length = rng.integers(5, 22)
+            start = rng.integers(0, n_obs - length)
+            injected[start : start + length, i] = True
+    y[injected] = 0.0
+
+    gate = stockout_gate(y)
+    flagged = gate == 0
+    assert gate.shape == y.shape and gate.dtype == np.float64
+    assert set(np.unique(gate)) <= {0.0, 1.0}
+    assert flagged[injected].all()
+    # The intermittent series keep all their zeros; a regular one may lose the odd zero day next to a stock-out.
+    assert not flagged[:, n_regular:].any()
+    assert (flagged & ~injected).sum() <= 0.01 * (~injected[:, :n_regular]).sum()
+
+
+def test_stockout_gate_runs_ends_nan_and_the_given_gate():
+    y = np.full((60, 5), 5.0)
+    y[10:13, 0] = 0.0  # a 3-day run at a rate of 5 a day
+    y[:4, 1] = 0.0  # a run at the start, judged by the days after it
+    y[:, 2] = 0.0  # never sells: no run is unlikely
+    y[17:20, 3] = y[21:24, 3] = 0.0  # two runs, cut by a NaN day
+    y[20, 3] = np.nan
+    y[30:35, 4] = 0.0  # days the given gate already closes
+    given = np.ones_like(y)
+    given[30:35, 4] = 0.0
+    given[50, 4] = 0.5
+
+    gate = stockout_gate(y, given)
+    expected = given.copy()
+    expected[10:13, 0] = expected[:4, 1] = expected[17:24, 3] = 0.0
+    np.testing.assert_array_equal(gate, expected)
+
+    # A smaller alpha needs a longer or likelier-to-sell run: 3 days at 5 a day is about exp(-14.5).
+    assert stockout_gate(y[:, :1], alpha=1e-7)[10:13].all()
+
+
+def test_stockout_gate_repeats_until_no_run_hides_another():
+    # A 6-day run two days after a 30-day one: on a first pass the long run's zeros pull the short one's rate down.
+    y = np.full((140, 1), 2.0)
+    y[40:70] = y[72:78] = 0.0
+    np.testing.assert_array_equal(np.flatnonzero(stockout_gate(y) == 0), np.r_[40:70, 72:78])
+
+
+def test_stockout_gate_validates_its_inputs():
+    y = np.ones((10, 2))
+    with pytest.raises(ValueError, match="n_obs, n_series"):
+        stockout_gate(np.ones(10))
+    with pytest.raises(ValueError, match="gate"):
+        stockout_gate(y, np.ones((10, 3)))
+    with pytest.raises(ValueError, match="gate"):
+        stockout_gate(y, np.full(y.shape, 2.0))
+    with pytest.raises(ValueError, match="window"):
+        stockout_gate(y, window=0)
+    with pytest.raises(ValueError, match="alpha"):
+        stockout_gate(y, alpha=1.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        stockout_gate(-y)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

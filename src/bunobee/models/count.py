@@ -932,6 +932,7 @@ class HierarchicalCount(Forecaster):
             ``1`` on the days a series is listed (it can sell), ``0`` where its mean is structurally zero, e.g. no
             listed price or the store is closed, shape of ``y``. ``None`` lists every day. A count on a gated day is
             taken as 0. The gate also picks the days of the level's anchor.
+            :func:`~bunobee.models.blocks.stockout_gate` builds one that also drops likely stock-outs.
         mcmc_args : Mapping | None
             On top of the model's ``NUTS`` settings for this fit; only for a model fitted by NUTS.
         seed : int

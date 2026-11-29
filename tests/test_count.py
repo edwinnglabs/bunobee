@@ -7,7 +7,8 @@ at once, as Orduz's M5 model does, with a short MAP fit. A panel whose level mov
 ``BlockWalk(pool_by=)``: it recovers the shared scale and keeps the total's intervals near their nominal coverage,
 and a slow test reports the coverage by level on the M5 aggregate panel with and without it. The full M5 check
 against the previous benchmark (WSPL within 0.0002 of 0.16302) runs outside this repository. A ``SeedEnsemble`` of
-three SVI fits must give a forecast quantile that varies less across seeds than one fit's.
+three SVI fits must give a forecast quantile that varies less across seeds than one fit's, and the gate of
+``stockout_gate`` must recover the level of series whose stock-outs pull it down.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import xarray as xr
 from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
 from bunobee.hierarchy import M5_INTERVALS
 from bunobee.models.base import NotFittedError, SeedEnsemble
+from bunobee.models.blocks import stockout_gate
 from bunobee.models.count import (
     DEFAULT_STEPS,
     DEFAULT_SUBSAMPLE,
@@ -623,6 +625,35 @@ class TestInputs:
         forecast = model.predict(horizon=4, num_draws=400)
         assert forecast["forecast_samples"].shape == (400, 4, 6)
         np.testing.assert_allclose(forecast["forecast_samples"].mean(("sample", "time")), self.Y.mean(0), rtol=0.35)
+
+
+def test_stockout_gate_recovers_the_level_the_stock_outs_pulled_down():
+    """Half the series run out of stock for the last 21 days; gating those runs out recovers their level."""
+    rng = np.random.default_rng(5)
+    n_obs, n_series = 168, 20
+    level = rng.uniform(np.log(4.0), np.log(20.0), n_series)
+    mean = np.broadcast_to(np.exp(level), (n_obs, n_series))
+    y = rng.negative_binomial(CONCENTRATION, CONCENTRATION / (CONCENTRATION + mean)).astype(float)
+    injected = np.zeros(y.shape, dtype=bool)
+    injected[-21:, :10] = True  # stock-outs that reach the origin
+    injected[60:74, 5:15] = True  # and earlier ones
+    y[injected] = 0.0
+
+    gate = stockout_gate(y)
+    assert gate.shape == y.shape and (gate[injected] == 0).all()
+
+    def level_error(gate):
+        model = HierarchicalCount(
+            level=Level(walk=BlockWalk(block=28, n_blocks=3)), inference=SVI(steps=1000, num_draws=100)
+        ).fit(y, gate=gate, seed=1)
+        intercept = model.idata_["level/intercept"].mean(("chain", "draw")).values
+        return np.abs(model._fitted["offset"] + intercept - level)
+
+    ungated, gated = level_error(None), level_error(gate)
+    # Without the gate the zeros at the origin pull the level of the first 10 series down by more than a factor of e.
+    assert ungated[:10].mean() > 1.0
+    assert gated[:10].mean() < 0.15
+    assert gated.max() < 0.35
 
 
 class TestSeedEnsemble:
