@@ -307,6 +307,11 @@ store to their own walk, with its own step scale (`"level/group_walk_scale"`), s
 share has a term of its own, in training and over the forecast. `pool_by=None`, the default, is the walk per series
 alone.
 
+A batch of series drawn at random can leave a small group out of many steps, and the fit keeps the parameters of
+the last, noisy step. `SVI(subsample=20, stratify_by="group", average_last=200)` draws each step's 20 series from every
+group of the `"group"` level, in proportion to its size, and keeps the guide parameters averaged over the last 200
+steps. Both steady the fit from seed to seed; by default neither is on.
+
 `level_scores` scores the draws against the actuals at every level of the hierarchy: the pinball loss of each
 quantile, and the coverage of each central interval, by default M5's nine quantiles and four intervals. With the
 in-sample actuals as `history` and a weight per series (e.g. its dollar sales), the pinball loss is M5's scaled and

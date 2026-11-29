@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SVI(stratify_by=, average_last=)` and the same options on `MAP` (#196). `stratify_by`, a level of the model's
+  hierarchy by name or a `Level`, draws each step's `subsample` series from every group of the level, at least one
+  per group and otherwise in proportion to the group's size, so a small group is in every minibatch when the
+  subsample is at least the number of groups. It needs `subsample`, and a level name needs a model with a
+  `hierarchy=`; both raise a clear error otherwise. `average_last=n` keeps the guide parameters averaged over the last
+  `n` steps instead of those of the last step, and draws the posterior at them, so the noise of the final steps does
+  not pass into it. The defaults, `None`, keep today's fits at the same seed.
 - `bunobee.models.SeedEnsemble(model, seeds=3)` fits a copy of any `Forecaster` per seed and pools their forecast
   draws (#195). `fit` and `predict` take the model's own arguments; the ensemble sets each fit's seed, and member `i`
   forecasts with seed `seed + i`. The forecast concatenates every member's draws along `sample`, so

@@ -16,8 +16,19 @@ from numpyro import distributions as dist
 from numpyro.infer import MCMC
 from numpyro.infer import NUTS as NUTSKernel
 
+from bunobee.hierarchy import Hierarchy, Level
 from bunobee.models.base import Forecaster, NotFittedError
-from bunobee.models.inference import MAP, NUTS, SVI, Inference, Posterior
+from bunobee.models.inference import (
+    GUIDES,
+    MAP,
+    NUTS,
+    SVI,
+    Inference,
+    Posterior,
+    _posterior_sites,
+    _stratum_sizes,
+    _subsample_plate,
+)
 
 N_STEPS, N_SERIES = 30, 12
 NUTS_ARGS = {"num_warmup": 30, "num_samples": 30}
@@ -59,6 +70,32 @@ class NoPlate(Pooled):
     def model(self, y: jnp.ndarray) -> None:
         mu = numpyro.sample("mu", dist.Normal(0.0, 10.0))
         numpyro.sample("obs", dist.Normal(mu, 0.5), obs=y)
+
+
+#: Group of each series of ``Grouped``: groups of 6, 3, 2 and 1 series.
+GROUPS = np.array([0] * 6 + [1] * 3 + [2] * 2 + [3])
+
+
+class Grouped(Pooled):
+    """``Pooled`` with a hierarchy, whose model records the series of every step's plate."""
+
+    def __init__(self, inference: Inference | None = None) -> None:
+        super().__init__(inference)
+        self.hierarchy = Hierarchy((Level("group", GROUPS, list("abcd")),))
+        self.batches: list[np.ndarray] = []
+
+    def model(self, y: jnp.ndarray) -> None:
+        mu = numpyro.sample("mu", dist.Normal(0.0, 10.0))
+        with numpyro.plate(self.series_plate, y.shape[1]) as idx:
+            jax.debug.callback(lambda batch: self.batches.append(np.asarray(batch)), idx)
+            alpha = numpyro.sample("alpha", dist.Normal(0.0, 1.0))
+            numpyro.deterministic("level", mu + alpha)
+            with numpyro.plate("time", y.shape[0], dim=-2):
+                numpyro.sample("obs", dist.Normal(mu + alpha, 0.5), obs=y[:, idx])
+
+
+def _constant(count):
+    return 0.05
 
 
 @pytest.fixture(scope="module")
@@ -183,6 +220,149 @@ class TestSVI:
         by_default = Pooled(SVI(steps=300, num_draws=5)).fit(pooled_y, seed=2)
         explicit = Pooled(SVI(steps=300, num_draws=5, schedule=cosine)).fit(pooled_y, seed=2)
         np.testing.assert_allclose(by_default.losses_, explicit.losses_, rtol=1e-6)
+
+    @pytest.mark.parametrize("subsample", [None, 4], ids=["whole", "subsample"])
+    def test_defaults_keep_the_fit_of_before(self, pooled_y, subsample):
+        """The fit with no ``stratify_by`` or ``average_last`` is the plain ``numpyro`` SVI run it always was."""
+        import optax
+        from numpyro.infer import SVI as NumPyroSVI
+        from numpyro.infer import Predictive, Trace_ELBO
+        from numpyro.optim import optax_to_numpyro
+
+        inference = SVI(subsample=subsample, steps=200, num_draws=10)
+        model = Pooled(inference).fit(pooled_y, seed=3)
+
+        inputs = {"y": jnp.asarray(pooled_y)}
+        fit_key, draw_key = jax.random.split(jax.random.PRNGKey(3))
+        schedule = optax.cosine_onecycle_schedule(transition_steps=200, peak_value=0.03)
+        optim = optax_to_numpyro(optax.chain(optax.clip_by_global_norm(10.0), optax.adam(schedule)))
+        train_model = model.model if subsample is None else _subsample_plate(model.model, "series", subsample)
+        guide = GUIDES["normal"](train_model, init_loc_fn=model._init_strategy())
+        result = NumPyroSVI(train_model, guide, optim, Trace_ELBO()).run(fit_key, 200, progress_bar=False, **inputs)
+        draw_guide = guide if subsample is None else GUIDES["normal"](model.model, init_loc_fn=model._init_strategy())
+        draws = Predictive(
+            model.model,
+            guide=draw_guide,
+            params=result.params,
+            num_samples=10,
+            return_sites=_posterior_sites(model.model, inputs),
+        )(draw_key, **inputs)
+
+        np.testing.assert_array_equal(model.losses_, result.losses)
+        for name, value in result.params.items():
+            np.testing.assert_array_equal(model.params_[name], value)
+        np.testing.assert_array_equal(model.idata_["alpha"].values[0], draws["alpha"])
+
+
+class TestStratify:
+    def test_every_group_is_in_every_minibatch(self, pooled_y):
+        k, steps = 4, 100
+        model = Grouped(SVI(subsample=k, steps=steps, num_draws=5, stratify_by="group"))
+        model.fit(pooled_y)
+        batches = [batch for batch in model.batches if batch.shape == (k,)]
+        # Every step's minibatch, of the model replaying the guide's, is one distinct series of each group.
+        assert len(batches) >= steps
+        for batch in batches:
+            assert len(set(batch.tolist())) == k
+            np.testing.assert_array_equal(np.sort(GROUPS[batch]), np.arange(4))
+        # The group of one series is always in; the others' series are drawn at random.
+        assert len({tuple(np.sort(batch)) for batch in batches}) > 1
+
+    def test_uniform_subsample_misses_groups(self, pooled_y):
+        model = Grouped(SVI(subsample=4, steps=100, num_draws=5))
+        model.fit(pooled_y)
+        batches = [batch for batch in model.batches if batch.shape == (4,)]
+        assert any(len(set(GROUPS[batch])) < 4 for batch in batches)
+
+    def test_larger_subsample_follows_the_group_sizes(self, pooled_y):
+        model = Grouped(SVI(subsample=8, steps=50, num_draws=5, stratify_by="group"))
+        model.fit(pooled_y)
+        for batch in (batch for batch in model.batches if batch.shape == (8,)):
+            np.testing.assert_array_equal(np.bincount(GROUPS[batch], minlength=4), [4, 2, 1, 1])
+
+    def test_level_or_its_name(self, pooled_y):
+        by_name = Grouped(SVI(subsample=4, steps=50, num_draws=5, stratify_by="group")).fit(pooled_y, seed=1)
+        level = by_name.hierarchy["group"]
+        by_level = Pooled(SVI(subsample=4, steps=50, num_draws=5, stratify_by=level)).fit(pooled_y, seed=1)
+        np.testing.assert_allclose(by_name.losses_, by_level.losses_, rtol=1e-6)
+
+    def test_fits_every_series(self, pooled_y):
+        model = Grouped(SVI(subsample=4, steps=1500, peak_lr=0.1, num_draws=50, stratify_by="group"))
+        idata = model.fit(pooled_y).idata_
+        assert np.isfinite(model.losses_).all()
+        level = idata["level"].mean(("chain", "draw")).values
+        np.testing.assert_allclose(level, pooled_y.mean(axis=0), atol=0.3)
+
+    def test_model_with_no_hierarchy_raises(self, pooled_y):
+        with pytest.raises(ValueError, match="has no hierarchy"):
+            Pooled(SVI(subsample=4, steps=10, stratify_by="group")).fit(pooled_y)
+
+    def test_subsample_below_the_groups_raises(self, pooled_y):
+        with pytest.raises(ValueError, match="between the 4 groups"):
+            Grouped(SVI(subsample=3, steps=10, stratify_by="group")).fit(pooled_y)
+
+    def test_level_of_other_series_raises(self, pooled_y):
+        level = Level("other", np.zeros(5, dtype=np.int64), ["x"])
+        with pytest.raises(ValueError, match="groups 5 series"):
+            Pooled(SVI(subsample=4, steps=10, stratify_by=level)).fit(pooled_y)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [({"stratify_by": "group"}, "needs subsample"), ({"subsample": 4, "stratify_by": 3}, "stratify_by")],
+    )
+    def test_rejects_bad_settings(self, kwargs, match):
+        with pytest.raises(ValueError, match=match):
+            SVI(**kwargs)
+
+    @pytest.mark.parametrize(
+        ("size", "expected"), [(4, [1, 1, 1, 1]), (6, [3, 1, 1, 1]), (8, [4, 2, 1, 1]), (12, [6, 3, 2, 1])]
+    )
+    def test_stratum_sizes(self, size, expected):
+        assert _stratum_sizes(GROUPS, size).tolist() == expected
+
+    def test_repr_shows_the_settings(self):
+        assert repr(SVI(subsample=4, stratify_by="group", average_last=5)).endswith(
+            "stratify_by='group', average_last=5)"
+        )
+        assert "stratify_by" not in repr(SVI())
+        assert repr(MAP(subsample=4, stratify_by="group")).endswith("subsample=4, stratify_by='group')")
+
+
+class TestAverageLast:
+    @pytest.mark.parametrize("cls", [SVI, MAP], ids=["svi", "map"])
+    def test_is_the_mean_of_the_last_steps(self, pooled_y, cls):
+        steps, n = 40, 3
+        averaged = Pooled(cls(steps=steps, schedule=_constant, average_last=n)).fit(pooled_y, seed=5)
+        # On a constant rate, a fit of m steps stops where the averaged run was at step m.
+        lasts = [
+            Pooled(cls(steps=m, schedule=_constant)).fit(pooled_y, seed=5).params_
+            for m in range(steps - n + 1, steps + 1)
+        ]
+        assert set(averaged.params_) == set(lasts[0])
+        for name, value in averaged.params_.items():
+            np.testing.assert_allclose(value, np.mean([p[name] for p in lasts], axis=0), rtol=1e-5, atol=1e-6)
+        assert averaged.losses_.shape == (steps,)
+
+    def test_last_one_is_the_default_fit(self, pooled_y):
+        default = Pooled(SVI(subsample=4, steps=100, num_draws=5)).fit(pooled_y, seed=2)
+        last = Pooled(SVI(subsample=4, steps=100, num_draws=5, average_last=1)).fit(pooled_y, seed=2)
+        np.testing.assert_allclose(last.losses_, default.losses_, rtol=1e-6)
+        for name, value in default.params_.items():
+            np.testing.assert_allclose(last.params_[name], value, rtol=1e-6)
+
+    def test_every_step(self, pooled_y):
+        model = Pooled(SVI(steps=20, num_draws=5, average_last=20)).fit(pooled_y)
+        assert model.losses_.shape == (20,)
+        assert np.isfinite(model.idata_["alpha"].values).all()
+
+    def test_posterior_is_drawn_at_the_averaged_params(self, pooled_y):
+        model = Pooled(MAP(steps=300, peak_lr=0.1, average_last=50)).fit(pooled_y)
+        np.testing.assert_allclose(model.idata_["alpha"].values[0, 0], model.params_["alpha_auto_loc"], rtol=1e-6)
+
+    @pytest.mark.parametrize("average_last", [0, 11, 2.5])
+    def test_rejects_bad_settings(self, average_last):
+        with pytest.raises(ValueError, match="average_last"):
+            SVI(steps=10, average_last=average_last)
 
 
 class TestAccepts:
