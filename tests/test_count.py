@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from bunobee import Hierarchy, aggregate_draws, draw_quantiles
+from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
 from bunobee.models.base import NotFittedError
 from bunobee.models.count import (
     DEFAULT_STEPS,
@@ -124,6 +124,18 @@ class TestPooledPanel:
         assert quantiles.dims == ("quantile", "time", "group")
         assert (quantiles.diff("quantile") >= 0).all()
         assert set(aggregate_draws(forecast, hierarchy)) == {"group", "store"}
+
+    def test_draws_go_through_level_scores(self, fitted, panel):
+        forecast = fitted.predict(horizon=FUTURE, num_draws=200)
+        hierarchy = _hierarchy()
+        scores = level_scores(forecast, panel["y_future"], hierarchy, history=panel["y"])
+        assert scores["pinball"].dims == ("level", "quantile")
+        assert scores["coverage"].dims == ("level", "interval")
+        assert list(scores["level"].values) == ["group", "store"]
+        assert np.isfinite(scores["pinball"]).all() and (scores["pinball"] >= 0).all()
+        # Wider intervals cover more, and the 99% interval of a well-specified fit covers most of the actuals.
+        assert (scores["coverage"].diff("interval") >= 0).all()
+        assert (scores["coverage"].sel(interval=0.99) > 0.8).all()
 
     def test_predict_is_reproducible_by_seed(self, fitted):
         first = fitted.predict(horizon=5, num_draws=20, seed=7)["forecast_samples"].values
