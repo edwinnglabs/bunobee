@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.models.blocks.stockout_gate(y, gate=None, window=28, alpha=1e-4)` builds a gate for
+  `HierarchicalCount.fit` that also drops likely stock-outs (#198). A run of consecutive listed zeros is gated out
+  when, with `S` units sold on the `n` listed days within `window` days on either side of it, the Poisson-gamma
+  chance `(n / (n + L)) ** (S + 1/2)` of `L` zeros is below `alpha`. The check repeats without the runs already
+  gated, so two stock-outs close together do not hide each other. It returns a float gate with the shape of `y`,
+  keeping the given `gate` elsewhere and 0 on NaN days. On a synthetic panel it flags every injected stock-out and
+  none of the zeros of the intermittent series, and a fit with its gate recovers the level at the origin that
+  stock-outs reaching the origin had pulled down by more than a factor of e.
 - `bunobee.reorder_draws(draws, template, seed=0)`, a Schaake shuffle that gives forecast draws the cross-series
   dependence of a template, after the model and for any model (#197). For each step and series it sorts the draws and
   places them at the ranks of the template's samples, e.g. past windows of the actuals with the draws' `(sample, time,

@@ -301,6 +301,18 @@ forecast = model.predict({"snap": snap[n_obs:]}, num_draws=200)  # forecast_samp
 store_quantiles = draw_quantiles(aggregate_draws(forecast, hierarchy, "store"), [0.05, 0.5, 0.95])
 ```
 
+A listed zero is taken as a real zero, so a stock-out pulls the level down and inflates the dispersion.
+`stockout_gate(y)` gates out the runs of zeros that a series' rate around them makes unlikely, and returns a gate for
+`fit` as it is. With `S` units sold on the `n` listed days within `window=28` days of a run, a run of `L` zeros goes
+when `(n / (n + L)) ** (S + 1/2)` is below `alpha=1e-4`. So a regular seller loses its stock-outs, while an
+intermittent item keeps its zeros:
+
+```python
+from bunobee.models.blocks import stockout_gate
+
+model.fit(y, {"snap": snap[:n_obs]}, gate=stockout_gate(y))  # pass an existing gate as stockout_gate(y, gate)
+```
+
 The walk above is drawn per series, so summed up the hierarchy its uncertainty averages out and the intervals of a
 store or of the total come out too narrow. `BlockWalk(pool_by="store")` adds a walk shared by the series of each
 store to their own walk, with its own step scale (`"level/group_walk_scale"`), so a level move the store's series
