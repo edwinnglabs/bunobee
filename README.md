@@ -254,6 +254,18 @@ map_fit = DLT(lev_sm=0.5, slp_sm=0.5, theta=0.8, inference=MAP()).fit(y_dlt)  # 
 print(svi.idata_.attrs["inference"], svi.losses_[-1])
 ```
 
+One fit depends on its seed, and a mean-field SVI guide tends to be too narrow. `SeedEnsemble` fits a copy of any
+model per seed and pools their forecast draws along `sample`, which steadies the forecast quantiles. It takes the
+model's own `fit` and `predict` arguments, minus the seed, and the forecast keeps the `(sample, time, series)` layout,
+with a `fit_seed` coord naming the fit of each draw:
+
+```python
+from bunobee.models import SeedEnsemble
+
+ensemble = SeedEnsemble(SSP(prior, inference=SVI(num_draws=200)), seeds=3).fit(y, Z)  # seeds 0, 1 and 2
+forecast = ensemble.predict(Z_future)  # forecast_samples (600, horizon, n_series)
+```
+
 ### Pooled count model for many series
 
 `HierarchicalCount` fits one negative binomial model to thousands of count series at once, by SVI on batches of

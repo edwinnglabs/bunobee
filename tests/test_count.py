@@ -6,7 +6,8 @@ time, series)`` that ``aggregate_draws`` and ``draw_quantiles`` take as they are
 at once, as Orduz's M5 model does, with a short MAP fit. A panel whose level moves with its group's walk checks
 ``BlockWalk(pool_by=)``: it recovers the shared scale and keeps the total's intervals near their nominal coverage,
 and a slow test reports the coverage by level on the M5 aggregate panel with and without it. The full M5 check
-against the previous benchmark (WSPL within 0.0002 of 0.16302) runs outside this repository.
+against the previous benchmark (WSPL within 0.0002 of 0.16302) runs outside this repository. A ``SeedEnsemble`` of
+three SVI fits must give a forecast quantile that varies less across seeds than one fit's.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import xarray as xr
 
 from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
 from bunobee.hierarchy import M5_INTERVALS
-from bunobee.models.base import NotFittedError
+from bunobee.models.base import NotFittedError, SeedEnsemble
 from bunobee.models.count import (
     DEFAULT_STEPS,
     DEFAULT_SUBSAMPLE,
@@ -622,3 +623,24 @@ class TestInputs:
         forecast = model.predict(horizon=4, num_draws=400)
         assert forecast["forecast_samples"].shape == (400, 4, 6)
         np.testing.assert_allclose(forecast["forecast_samples"].mean(("sample", "time")), self.Y.mean(0), rtol=0.35)
+
+
+class TestSeedEnsemble:
+    """Pooling the draws of three SVI fits steadies a forecast quantile across seeds."""
+
+    def test_pooled_quantile_varies_less_across_seeds_than_one_fit(self):
+        y = np.random.default_rng(0).poisson(5.0, size=(84, 4))
+
+        def _model() -> HierarchicalCount:
+            walk = BlockWalk(block=7, n_blocks=4)
+            return HierarchicalCount(level=Level(walk=walk), inference=SVI(steps=300, num_draws=50))
+
+        def _q90(model) -> float:
+            forecast = model.predict(horizon=7)
+            assert forecast["forecast_samples"].dims == ("sample", "time", "series")
+            return float(draw_quantiles(forecast["forecast_samples"].sum("series"), 0.9).mean())
+
+        singles = [_q90(_model().fit(y, seed=seed)) for seed in range(9)]
+        pooled = [_q90(SeedEnsemble(_model(), seeds=range(3 * k, 3 * k + 3)).fit(y)) for k in range(3)]
+        logger.info("sd of the q90 across seeds: one fit %.3f, three fits %.3f", np.std(singles), np.std(pooled))
+        assert np.std(pooled, ddof=1) < np.std(singles, ddof=1)
