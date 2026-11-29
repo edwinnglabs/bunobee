@@ -323,6 +323,21 @@ scores = level_scores(forecast, y_future, hierarchy, history=y)  # pinball (leve
 scores["coverage"].to_pandas()  # one row per level, one column per interval
 ```
 
+Summed draws carry only the cross-series dependence the model builds in. `reorder_draws` fixes this after the model,
+for any model, by the Schaake shuffle: it reorders each series' draws to the ranks of a template of past windows of
+the same `(sample, time, series)` shape, so the sums up the hierarchy spread as the series moved together in history.
+Each series' draws keep their values, so its forecast distribution and its scores at the bottom level are unchanged.
+Ties in the template, such as the zeros of count series, are broken at random by `seed`.
+
+```python
+from bunobee import reorder_draws
+
+starts = rng.choice(n_obs - horizon + 1, size=200, replace=False)  # one past window per draw
+template = np.stack([y[start : start + horizon] for start in starts])  # (200, 28, 60)
+reordered = reorder_draws(forecast, template)  # forecast_samples (200, 28, 60), reordered per series
+scores = level_scores(reordered, y_future, hierarchy, history=y)
+```
+
 The other terms are `DayOfMonth`, `Events` and `Fourier`. `pool_by=None`, the default, gives each series its own
 effect. Orduz's M5 model, rebuilt on this class, scores a mean WSPL of 0.16228 (sd 0.0014) on the M5 evaluation
 window over seeds 42 to 46. The previous benchmark scores 0.16272 (sd 0.0006).

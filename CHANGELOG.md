@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.reorder_draws(draws, template, seed=0)`, a Schaake shuffle that gives forecast draws the cross-series
+  dependence of a template, after the model and for any model (#197). For each step and series it sorts the draws and
+  places them at the ranks of the template's samples, e.g. past windows of the actuals with the draws' `(sample, time,
+  series)` shape, so the sums up a `Hierarchy` spread as the series moved together in history. Each series' draws
+  keep their values, so `level_scores` at the bottom level is unchanged. Ties in the template are broken at random by
+  `seed`. It takes an array, a `DataArray` or the dataset `predict` returns and gives back the same; coords along
+  `sample` other than `sample`, such as `SeedEnsemble`'s `fit_seed`, are dropped. On a panel whose series have
+  correlation 0.6, independent draws reordered to a correlated template give the total the template's spread, and its
+  95% interval covers near its nominal rate instead of about 60%.
 - `SVI(stratify_by=, average_last=)` and the same options on `MAP` (#196). `stratify_by`, a level of the model's
   hierarchy by name or a `Level`, draws each step's `subsample` series from every group of the level, at least one
   per group and otherwise in proportion to the group's size, so a small group is in every minibatch when the

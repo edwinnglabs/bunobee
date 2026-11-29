@@ -9,6 +9,8 @@ from a per-series table with :meth:`Hierarchy.from_frame`. :func:`aggregate_draw
 draws, an array or the dataset ``SSP.predict`` returns, to ``(sample, time, group)``; :func:`draw_quantiles` takes
 quantiles over ``sample``. :func:`level_scores` scores the draws against the actuals at every level: the pinball loss
 of each quantile, optionally scaled and weighted as in M5's WSPL, and the coverage of each central interval.
+:func:`reorder_draws` reorders each series' draws to the ranks of past windows (a Schaake shuffle), so the sums carry
+the cross-series dependence seen in history and each series' own distribution is unchanged.
 """
 
 from __future__ import annotations
@@ -257,6 +259,86 @@ def draw_quantiles(
             raise ValueError(f"the draws have no {SAMPLE_DIM!r} dim; their dims are {draws.dims}")
         return draws.quantile(quantiles, dim=SAMPLE_DIM)
     return np.quantile(np.asarray(draws), quantiles, axis=0)
+
+
+def reorder_draws(
+    draws: np.ndarray | xr.DataArray | xr.Dataset,
+    template: np.ndarray | xr.DataArray,
+    *,
+    seed: int | None = 0,
+) -> np.ndarray | xr.DataArray | xr.Dataset:
+    """Reorder each series' draws to the ranks of a template, so their sums carry its cross-series dependence.
+
+    This is the Schaake shuffle, an empirical copula. For each step and series the draws are sorted, and the draw
+    at sample ``s`` becomes the one whose rank among the draws is the rank of ``template[s]`` among the template's
+    samples at that step and series. Each series' draws at each step are the same values as before, so its forecast
+    distribution is unchanged. Only which draws of different series and steps share a sample changes: it is now the
+    template's, so the series rise and fall together across the samples as they did in the template, and the sums
+    up a :class:`Hierarchy` spread as wide as that dependence makes them.
+
+    A template is usually ``n_sample`` past windows of the actuals, each as long as the horizon: ``template[s, t, i]``
+    is series ``i``'s value ``t`` steps into window ``s``.
+
+    Parameters
+    ----------
+    draws : np.ndarray | xr.DataArray | xr.Dataset
+        Bottom-level draws: an array of shape ``(sample, time, series)`` (any shape after ``sample``), a
+        ``DataArray`` with a ``sample`` dim, or a dataset holding ``forecast_samples``, as ``SSP.predict``,
+        ``DLT.predict`` and ``HierarchicalCount.predict`` return.
+    template : np.ndarray | xr.DataArray
+        Values whose ranks over the samples set the order, with the shape of ``draws``: an array shaped as the
+        draws' array, or, for ``DataArray`` draws, as them with ``sample`` moved first and ``series`` last, e.g.
+        ``(sample, time, series)``; or a ``DataArray`` with the draws' dims. Only its ranks matter, so it may be on
+        any scale. It must be finite.
+    seed : int | None
+        Seed of the random order given to tied template values, e.g. the many zeros of count series. Breaking ties
+        by window order would tie the series together through the windows alone. ``None`` draws a fresh order.
+
+    Returns
+    -------
+    np.ndarray | xr.DataArray | xr.Dataset
+        The reordered draws, of the type, shape and dims of ``draws``. A ``DataArray`` keeps its coords but those
+        along ``sample`` other than ``sample`` itself, such as ``SeedEnsemble``'s ``fit_seed``, which no longer
+        name the source of a draw. A dataset has its ``forecast_samples`` replaced and the same coords dropped.
+    """
+    if isinstance(draws, xr.Dataset):
+        if DRAWS_VAR not in draws:
+            raise KeyError(f"the dataset has no {DRAWS_VAR!r} variable; its variables are {list(draws.data_vars)}")
+        reordered = reorder_draws(draws[DRAWS_VAR], template, seed=seed)
+        return _drop_sample_coords(draws).assign({DRAWS_VAR: reordered})
+    if isinstance(draws, xr.DataArray):
+        if SAMPLE_DIM not in draws.dims:
+            raise ValueError(f"the draws have no {SAMPLE_DIM!r} dim; their dims are {draws.dims}")
+        last = (SERIES_DIM,) if SERIES_DIM in draws.dims else ()
+        moved = draws.transpose(SAMPLE_DIM, ..., *last)
+        if isinstance(template, xr.DataArray):
+            if set(template.dims) != set(moved.dims):
+                raise ValueError(f"the template must have the draws' dims {moved.dims}; got {template.dims}")
+            template = template.transpose(*moved.dims)
+        values = _schaake_shuffle(moved.values, template, seed)
+        out = moved.copy(data=values)
+        return _drop_sample_coords(out).transpose(*draws.dims)
+    if isinstance(template, xr.DataArray):
+        template = template.values
+    return _schaake_shuffle(np.asarray(draws), template, seed)
+
+
+def _schaake_shuffle(draws: np.ndarray, template: np.ndarray, seed: int | None) -> np.ndarray:
+    """``draws`` sorted along axis 0 and placed at the ranks of ``template`` along it, ties broken at random."""
+    template = np.asarray(template, dtype=np.float64)
+    if draws.ndim < 1 or template.shape != draws.shape:
+        raise ValueError(f"the template must have the draws' shape {draws.shape}; got {template.shape}")
+    if not np.isfinite(template).all():
+        raise ValueError("the template must be finite")
+    tiebreak = np.random.default_rng(seed).random(template.shape)
+    ranks = np.argsort(np.lexsort((tiebreak, template), axis=0), axis=0)
+    return np.take_along_axis(np.sort(draws, axis=0), ranks, axis=0)
+
+
+def _drop_sample_coords(obj: xr.DataArray | xr.Dataset) -> xr.DataArray | xr.Dataset:
+    """``obj`` without its non-index coords along ``sample``."""
+    stale = [name for name, coord in obj.coords.items() if SAMPLE_DIM in coord.dims and name != SAMPLE_DIM]
+    return obj.drop_vars(stale)
 
 
 def level_scores(
