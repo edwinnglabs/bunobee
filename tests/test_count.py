@@ -157,6 +157,26 @@ class TestPooledPanel:
         assert draws[:, :, 5:].sum() > 0
 
 
+def test_forecast_spreads_out_over_the_blocks_of_the_horizon():
+    """A 56-day forecast of 28-day blocks takes two walk steps, so it is more uncertain at day 50 than at day 5."""
+    rng = np.random.default_rng(4)
+    n_series, block, n_blocks = 20, 28, 6
+    walk = np.repeat(rng.normal(0.0, 0.2, (n_blocks, n_series)).cumsum(0), block, axis=0)
+    y = rng.poisson(np.exp(np.log(200.0) + walk)).astype(float)
+    model = HierarchicalCount(
+        level=Level(walk=BlockWalk(block=block, n_blocks=n_blocks)),
+        obs=Poisson(),
+        inference=SVI(steps=1000, num_draws=100),
+    ).fit(y, seed=0)
+    assert float(model.idata_["level/walk_scale"].mean()) == pytest.approx(0.2, rel=0.3)
+
+    draws = model.predict(horizon=56, num_draws=500, seed=1)["forecast_samples"].values
+    spread = np.log1p(draws).std(axis=0)  # (time, series), on the log scale of the walk
+    assert (spread[50] > spread[5]).all()
+    # The first block carries one step and the second two, so the walk's variance doubles.
+    assert spread[50].mean() / spread[5].mean() > 1.2
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Every component at once, as in Orduz's M5 model
 # ---------------------------------------------------------------------------------------------------------------------
