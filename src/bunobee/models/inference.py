@@ -10,7 +10,8 @@ a :class:`Posterior`, whose samples are grouped by chain for every method, so th
 - :class:`SVI` fits an ``AutoNormal`` (or ``AutoDelta``) guide with a one-cycle Adam schedule and global-norm gradient
   clipping, then draws the posterior from the guide. With ``subsample=k`` each step sees ``k`` series, drawn from the
   model's series plate (:attr:`~bunobee.models.base.Forecaster.series_plate`), which is how a pooled model over
-  tens of thousands of series fits when NUTS cannot.
+  tens of thousands of series fits when NUTS cannot. ``stratify_by=<level>`` draws each step's series from every
+  group of a hierarchy level, and ``average_last=n`` keeps the guide parameters averaged over the last ``n`` steps.
 - :class:`MAP` is SVI with an ``AutoDelta`` guide and one draw.
 
 SVI and MAP need ``optax``, from the optional ``optim`` extra: ``pip install 'bunobee[optim]'``.
@@ -23,12 +24,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import jax
+import jax.numpy as jnp
+import numpy as np
 from numpyro import handlers
 from numpyro.infer import MCMC, Predictive, Trace_ELBO
 from numpyro.infer import NUTS as _NUTSKernel
 from numpyro.infer import SVI as _SVI
 from numpyro.infer.autoguide import AutoDelta, AutoNormal
 from numpyro.primitives import Messenger
+
+from bunobee.hierarchy import Level
 
 if TYPE_CHECKING:
     from bunobee.models.base import Forecaster
@@ -159,11 +164,24 @@ class SVI:
     schedule : Callable | None
         The learning rate of each step, an ``optax`` schedule such as ``optax.linear_onecycle_schedule(steps, 0.03)``.
         By default ``None``, ``optax.cosine_onecycle_schedule(steps, peak_lr)``; ``peak_lr`` is not used otherwise.
+    stratify_by : str | Level | None
+        A level of the model's hierarchy, by name or as a :class:`~bunobee.hierarchy.Level`, to stratify the
+        subsample by; needs ``subsample``. Each step then draws its ``subsample`` series from every group of the level,
+        at least one per group and otherwise in proportion to the group's size, so every group is in every step. The
+        subsample must be at least the number of groups. The likelihood is still scaled up by
+        ``n_series / subsample``, so a group whose share is rounded up weighs slightly more. By default ``None``, the
+        series are drawn uniformly at random.
+    average_last : int | None
+        Keep the mean of the guide parameters over the last ``average_last`` steps instead of those of the last step,
+        so the noise of the final steps does not pass into the posterior. At most ``steps``. By default ``None``, the
+        parameters of the last step.
 
     Examples
     --------
     >>> SVI(subsample=1500, steps=5000)  # doctest: +ELLIPSIS
     SVI(guide='normal', subsample=1500, steps=5000, ...)
+    >>> SVI(subsample=1500, stratify_by="store", average_last=200).average_last
+    200
     """
 
     name = "SVI"
@@ -179,6 +197,8 @@ class SVI:
         *,
         progress_bar: bool = False,
         schedule: Callable[[Any], Any] | None = None,
+        stratify_by: str | Level | None = None,
+        average_last: int | None = None,
     ) -> None:
         if guide not in GUIDES:
             raise ValueError(f"guide must be one of {sorted(GUIDES)}, got {guide!r}")
@@ -194,6 +214,13 @@ class SVI:
             raise ValueError(f"clip_norm must be positive, got {clip_norm}")
         if schedule is not None and not callable(schedule):
             raise ValueError(f"schedule must be an optax schedule (a callable of the step) or None, got {schedule!r}")
+        if stratify_by is not None:
+            if not isinstance(stratify_by, (str, Level)):
+                raise ValueError(f"stratify_by must be a hierarchy level name, a Level or None, got {stratify_by!r}")
+            if subsample is None:
+                raise ValueError("stratify_by needs subsample: it stratifies the series each step subsamples")
+        if average_last is not None and not (isinstance(average_last, int) and 1 <= average_last <= steps):
+            raise ValueError(f"average_last must be an int in [1, steps={steps}] or None, got {average_last!r}")
         self.guide = guide
         self.subsample = subsample
         self.steps = steps
@@ -202,12 +229,15 @@ class SVI:
         self.num_draws = num_draws
         self.progress_bar = progress_bar
         self.schedule = schedule
+        self.stratify_by = stratify_by
+        self.average_last = average_last
 
     def run(self, model: Forecaster, inputs: Mapping[str, Any], key: jax.Array) -> Posterior:
         """Fit the guide to ``model.model``, then draw the posterior from it.
 
         The posterior keeps the guide, its fitted parameters and the loss per step as ``extras["guide"]``,
-        ``extras["params"]`` and ``extras["losses"]``.
+        ``extras["params"]`` and ``extras["losses"]``. With ``average_last``, ``extras["params"]`` is the mean over
+        the last steps, and the posterior is drawn at it.
         """
         optim = self._optimizer()
         fit_key, draw_key = jax.random.split(key)
@@ -215,14 +245,22 @@ class SVI:
         guide_cls = GUIDES[self.guide]
 
         train_model = model.model
+        strata = None
         if self.subsample is not None:
             if model.series_plate is None:
                 raise ValueError(f"{type(model).__name__} has no series plate, so SVI cannot subsample it")
-            train_model = _subsample_plate(model.model, model.series_plate, self.subsample)
+            if self.stratify_by is not None:
+                strata = self._strata(model)
+            train_model = _subsample_plate(model.model, model.series_plate, self.subsample, strata)
         guide = guide_cls(train_model, init_loc_fn=init_loc_fn)
-        result = _SVI(train_model, guide, optim, Trace_ELBO()).run(
-            fit_key, self.steps, progress_bar=self.progress_bar, **inputs
-        )
+        # The model replays the guide's subsample indices, so a stratified subsample is drawn in the guide too.
+        train_guide = guide if strata is None else _subsample_plate(guide, model.series_plate, self.subsample, strata)
+        svi = _SVI(train_model, train_guide, optim, Trace_ELBO())
+        if self.average_last is None:
+            result = svi.run(fit_key, self.steps, progress_bar=self.progress_bar, **inputs)
+            params, losses = result.params, result.losses
+        else:
+            params, losses = self._run_averaged(svi, fit_key, inputs)
 
         # A guide fitted on subsamples draws only a subsample; a fresh guide over the full plate reads the same
         # full-size parameters and draws every series.
@@ -230,12 +268,48 @@ class SVI:
         draws = Predictive(
             model.model,
             guide=draw_guide,
-            params=result.params,
+            params=params,
             num_samples=self.num_draws,
             return_sites=_posterior_sites(model.model, inputs),
         )(draw_key, **inputs)
         samples = {name: value[None] for name, value in draws.items()}
-        return Posterior(samples, self.name, {"guide": guide, "params": result.params, "losses": result.losses})
+        return Posterior(samples, self.name, {"guide": guide, "params": params, "losses": losses})
+
+    def _strata(self, model: Forecaster) -> np.ndarray:
+        """The group of every series in the level ``stratify_by`` names, from the model's ``hierarchy``."""
+        spec = self.stratify_by
+        if isinstance(spec, Level):
+            return spec.group_idx
+        hierarchy = getattr(model, "hierarchy", None)
+        if hierarchy is None:
+            raise ValueError(
+                f"stratify_by={spec!r} names a hierarchy level, but {type(model).__name__} has no hierarchy; "
+                "give the model a hierarchy= or pass a Level"
+            )
+        return hierarchy[spec].group_idx
+
+    def _run_averaged(self, svi: _SVI, key: jax.Array, inputs: Mapping[str, Any]) -> tuple[Any, jax.Array]:
+        """Run ``svi`` for ``steps`` steps; return the mean parameters over the last ``average_last`` and the losses.
+
+        The steps are those ``svi.run`` takes, so the run follows the same path as without averaging.
+        """
+        n_avg = self.average_last
+        n_head = self.steps - n_avg
+        if n_head:
+            head = svi.run(key, n_head, progress_bar=self.progress_bar, **inputs)
+            state, head_losses = head.state, [head.losses]
+        else:
+            state, head_losses = svi.init(key, **inputs), []
+
+        def step(carry: tuple[Any, Any], _: None) -> tuple[tuple[Any, Any], jax.Array]:
+            state, total = carry
+            state, loss = svi.update(state, **inputs)
+            return (state, jax.tree.map(jnp.add, total, svi.get_params(state))), loss
+
+        zeros = jax.tree.map(jnp.zeros_like, svi.get_params(state))
+        (_, total), tail_losses = jax.lax.scan(step, (state, zeros), None, length=n_avg)
+        params = jax.tree.map(lambda value: value / n_avg, total)
+        return params, jnp.concatenate([*head_losses, tail_losses])
 
     def _optimizer(self) -> Any:
         try:
@@ -254,8 +328,14 @@ class SVI:
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}(guide={self.guide!r}, subsample={self.subsample!r}, steps={self.steps}, "
-            f"peak_lr={self.peak_lr}, clip_norm={self.clip_norm}, num_draws={self.num_draws})"
+            f"peak_lr={self.peak_lr}, clip_norm={self.clip_norm}, num_draws={self.num_draws}{self._extra_repr()})"
         )
+
+    def _extra_repr(self) -> str:
+        """The ``stratify_by`` and ``average_last`` settings for the repr, those that are set."""
+        stratify_by = self.stratify_by.name if isinstance(self.stratify_by, Level) else self.stratify_by
+        settings = {"stratify_by": stratify_by, "average_last": self.average_last}
+        return "".join(f", {name}={value!r}" for name, value in settings.items() if value is not None)
 
 
 class MAP(SVI):
@@ -266,7 +346,7 @@ class MAP(SVI):
 
     Parameters
     ----------
-    steps, peak_lr, clip_norm, subsample, progress_bar, schedule
+    steps, peak_lr, clip_norm, subsample, progress_bar, schedule, stratify_by, average_last
         As for :class:`SVI`.
 
     Examples
@@ -286,6 +366,8 @@ class MAP(SVI):
         *,
         progress_bar: bool = False,
         schedule: Callable[[Any], Any] | None = None,
+        stratify_by: str | Level | None = None,
+        average_last: int | None = None,
     ) -> None:
         super().__init__(
             guide="delta",
@@ -296,21 +378,28 @@ class MAP(SVI):
             num_draws=1,
             progress_bar=progress_bar,
             schedule=schedule,
+            stratify_by=stratify_by,
+            average_last=average_last,
         )
 
     def __repr__(self) -> str:
         return (
             f"MAP(steps={self.steps}, peak_lr={self.peak_lr}, clip_norm={self.clip_norm}, "
-            f"subsample={self.subsample!r})"
+            f"subsample={self.subsample!r}{self._extra_repr()})"
         )
 
 
 class _subsample_plate(Messenger):
-    """Run ``fn`` with the plate ``name`` subsampled to ``size``, as ``numpyro.plate(name, n, subsample_size=size)``."""
+    """Run ``fn`` with the plate ``name`` subsampled to ``size``, as ``numpyro.plate(name, n, subsample_size=size)``.
 
-    def __init__(self, fn: Callable, name: str, size: int) -> None:
+    With ``strata``, the group of every series of the plate, the subsample is drawn by :func:`_stratified_subsample`
+    instead of uniformly at random.
+    """
+
+    def __init__(self, fn: Callable, name: str, size: int, strata: np.ndarray | None = None) -> None:
         self.name = name
         self.size = size
+        self.strata = None if strata is None else np.asarray(strata)
         super().__init__(fn)
 
     def process_message(self, msg: dict) -> None:
@@ -323,6 +412,86 @@ class _subsample_plate(Messenger):
         if self.size != full_size:
             # None makes the outer seed handler draw the subsample indices.
             msg["value"] = None
+            if self.strata is not None:
+                if self.strata.shape != (full_size,):
+                    raise ValueError(
+                        f"stratify_by groups {self.strata.size} series but plate {self.name!r} has {full_size}"
+                    )
+                msg["fn"] = _stratified_subsample(self.strata, self.size)
+
+
+def _stratum_sizes(strata: np.ndarray, size: int) -> np.ndarray:
+    """How many of a stratified subsample of ``size`` series each group gets.
+
+    Every group with series gets at least one, and no more than it has; the rest follow the groups' sizes, by the
+    largest remainder.
+
+    Parameters
+    ----------
+    strata : np.ndarray
+        Integer group of every series, shape ``(n_series,)``.
+    size : int
+        Series in the subsample, at least the number of groups with series and at most ``n_series``.
+
+    Returns
+    -------
+    np.ndarray
+        Series of each group in the subsample, shape ``(strata.max() + 1,)``, summing to ``size``.
+
+    Examples
+    --------
+    >>> _stratum_sizes(np.array([0, 0, 0, 0, 0, 0, 1, 1, 2]), 4).tolist()
+    [2, 1, 1]
+    """
+    counts = np.bincount(strata)
+    n_groups = int((counts > 0).sum())
+    if not n_groups <= size <= counts.sum():
+        raise ValueError(
+            f"a stratified subsample needs between the {n_groups} groups and the {counts.sum()} series, got {size}"
+        )
+    target = size * counts / counts.sum()
+    alloc = np.where(counts > 0, np.clip(np.floor(target), 1, counts), 0).astype(np.int64)
+    while alloc.sum() < size:
+        room = np.where(alloc < counts, target - alloc, -np.inf)
+        alloc[np.argmax(room)] += 1
+    while alloc.sum() > size:
+        spare = np.where(alloc > 1, target - alloc, np.inf)
+        alloc[np.argmin(spare)] -= 1
+    return alloc
+
+
+def _stratified_subsample(strata: np.ndarray, size: int) -> Callable[..., jax.Array]:
+    """A plate's subsample function that draws :func:`_stratum_sizes` series from each group, without replacement.
+
+    Parameters
+    ----------
+    strata : np.ndarray
+        Integer group of every series of the plate, shape ``(n_series,)``.
+    size : int
+        Series in the subsample.
+
+    Returns
+    -------
+    Callable
+        ``fn(n_series, size, rng_key)``, the signature of the plate's own subsample function, returning ``size``
+        distinct series indices, grouped by group.
+    """
+    strata = np.asarray(strata)
+    counts = np.bincount(strata)
+    alloc = _stratum_sizes(strata, size)
+    starts = np.cumsum(counts) - counts
+    # Sorted by group then by a uniform key, the series of each group form a block in random order; take the first
+    # alloc[g] of block g.
+    positions = jnp.asarray(np.concatenate([start + np.arange(n) for start, n in zip(starts, alloc)]))
+    groups = jnp.asarray(strata)
+
+    def fn(full_size: int, subsample_size: int, rng_key: jax.Array | None = None) -> jax.Array:
+        if rng_key is None:
+            raise ValueError("a stratified subsample needs a random key; only SVI subsamples")
+        keys = jax.random.uniform(rng_key, (full_size,))
+        return jnp.lexsort((keys, groups))[positions]
+
+    return fn
 
 
 def _posterior_sites(model: Callable, inputs: Mapping[str, Any]) -> list[str]:
