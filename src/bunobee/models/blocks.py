@@ -25,7 +25,8 @@ Conventions
   subsampled or not, and samples them under it. Per-series inputs (a group index, an array of scales) cover all the
   series; the block subsamples them to the plate's batch. :func:`pooled_effect` and :func:`group_shocks` sample
   group-level sites, so call them outside the series plate. :func:`block_walk` samples no plate over series; call it
-  inside the series plate with a per-series ``scale``.
+  inside the series plate with a per-series ``scale``, or inside a plate over groups with a per-group one for a walk
+  that the series of a group share.
 """
 
 from __future__ import annotations

@@ -289,6 +289,12 @@ forecast = model.predict({"snap": snap[n_obs:]}, num_draws=200)  # forecast_samp
 store_quantiles = draw_quantiles(aggregate_draws(forecast, hierarchy, "store"), [0.05, 0.5, 0.95])
 ```
 
+The walk above is drawn per series, so summed up the hierarchy its uncertainty averages out and the intervals of a
+store or of the total come out too narrow. `BlockWalk(pool_by="store")` adds a walk shared by the series of each
+store to their own walk, with its own step scale (`"level/group_walk_scale"`), so a level move the store's series
+share has a term of its own, in training and over the forecast. `pool_by=None`, the default, is the walk per series
+alone.
+
 `level_scores` scores the draws against the actuals at every level of the hierarchy: the pinball loss of each
 quantile, and the coverage of each central interval, by default M5's nine quantiles and four intervals. With the
 in-sample actuals as `history` and a weight per series (e.g. its dollar sales), the pinball loss is M5's scaled and
