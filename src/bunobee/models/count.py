@@ -251,7 +251,8 @@ class BlockWalk:
     """The walk of the level: a random walk over blocks of ``block`` days, zero on the last training block.
 
     See :func:`~bunobee.models.blocks.block_walk`. A step's scale is ``HalfNormal(scale)``, one per group of
-    ``scale_by``.
+    ``scale_by``. A forecast takes one more step per ``block`` days of the horizon, so a forecast of 56 days with
+    28-day blocks takes two and is more uncertain in its second block than in its first.
 
     Parameters
     ----------
@@ -287,10 +288,11 @@ class Level:
     - ``shift[g] ~ Normal(0, shift_scale)`` per group of ``shift_by``, none with ``shift_by=None``;
     - ``walk`` is :class:`BlockWalk`, zero on the last training block, none with ``walk=None``.
 
-    The walk is zero at the origin, so the level there is the anchor plus the intercept and the shift.
+    The walk is zero at the origin, so the level there is the anchor plus the intercept and the shift. Over the
+    forecast it moves on by one step per block of the horizon.
 
     Sites: ``"<name>/intercept_scale"``, ``"<name>/intercept"``, ``"<name>/shift"``, ``"<name>/walk_scale"`` and the
-    walk's ``"<name>/walk/step"`` and ``"<name>/walk/future"``.
+    walk's ``"<name>/walk/step"`` and, forecasting, ``"<name>/walk/future"``, one step per forecast block.
 
     Parameters
     ----------

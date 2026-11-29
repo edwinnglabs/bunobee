@@ -163,6 +163,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `block_walk` takes one future step per block of the horizon, `ceil(future / block_len)` of them, each moving on
+  from the one before (#193). The forecast of `HierarchicalCount` with a `BlockWalk` level therefore spreads out with
+  the horizon: a 56-day forecast of 28-day blocks has two steps, the second block twice the walk's variance of the
+  first. `block_index` numbers the forecast blocks `n_blocks`, `n_blocks + 1`, … instead of putting every forecast
+  day in block `n_blocks`. A horizon of at most one block keeps the sites, shapes and draws of before at the same
+  seed.
 - **Breaking (since 0.0.7.dev2):** `DLT.predict` returns the layout of `SSP.predict` (#183): `forecast_samples` and
   `mu_samples` (plus `eps_samples` with `noise_embed`) with dims `(sample, time, series)` over the horizon only, with
   a `series` dim of size 1 and `time` counted from 0 at the first step after the train end. So `aggregate_draws` and

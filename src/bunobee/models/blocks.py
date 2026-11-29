@@ -104,7 +104,8 @@ def block_index(horizon: Horizon, block_len: int, n_blocks: int) -> Array:
     """Block of every day, numbered so that the last training block is ``n_blocks - 1``.
 
     Blocks are ``block_len`` days long and end at the forecast origin. Days earlier than ``n_blocks`` blocks before
-    the origin share block ``0``, and every forecast day is in block ``n_blocks``.
+    the origin share block ``0``. The forecast days are cut into blocks from the origin on, the last possibly partial:
+    forecast day ``f`` (``0`` the first) is in block ``n_blocks + f // block_len``.
 
     Parameters
     ----------
@@ -118,12 +119,13 @@ def block_index(horizon: Horizon, block_len: int, n_blocks: int) -> Array:
     Returns
     -------
     Array
-        Integer block of each day, shape ``(horizon.duration,)``, in ``[0, n_blocks]``.
+        Integer block of each day, shape ``(horizon.duration,)``, in ``[0, n_blocks + n_future)`` with ``n_future =
+        ceil(horizon.future / block_len)``.
     """
     if block_len < 1 or n_blocks < 1:
         raise ValueError(f"block_len and n_blocks must be at least 1, got {block_len} and {n_blocks}")
     t = jnp.arange(horizon.duration)
-    return jnp.clip((t - horizon.n_obs) // block_len + n_blocks, 0, n_blocks)
+    return jnp.maximum((t - horizon.n_obs) // block_len + n_blocks, 0)
 
 
 def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int, n_blocks: int) -> Array:
@@ -131,11 +133,14 @@ def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int
 
     The walk takes one ``Normal(0, scale)`` step between consecutive training blocks. It is pinned to zero on the
     last training block, so each earlier block is minus the sum of the steps after it, and an intercept added to the
-    walk is the level at the forecast origin. With ``horizon.future > 0`` one more step moves the forecast block.
+    walk is the level at the forecast origin. With ``horizon.future > 0`` the forecast days are cut into ``n_future =
+    ceil(horizon.future / block_len)`` blocks from the origin on, and the walk takes one more ``Normal(0, scale)`` step
+    into each: forecast block ``k`` is the sum of the first ``k + 1`` future steps, so the forecast spreads out with
+    the horizon. A horizon of at most one block takes a single step, over every forecast day.
 
     Sites: ``"<name>/step"``, shape ``(n_blocks - 1, *batch)``, and with a forecast ``"<name>/future"``, shape
-    ``(1, *batch)``, under the plates ``"<name>/blocks"`` and ``"<name>/future_blocks"`` at ``dim=-2``. ``batch`` is
-    the shape of ``scale`` and of the enclosing plates, e.g. the series plate.
+    ``(n_future, *batch)``, under the plates ``"<name>/blocks"`` and ``"<name>/future_blocks"`` at ``dim=-2``.
+    ``batch`` is the shape of ``scale`` and of the enclosing plates, e.g. the series plate.
 
     Parameters
     ----------
@@ -154,7 +159,7 @@ def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int
     -------
     Array
         The walk on every day, shape ``(horizon.duration, *batch)``: constant within a block, zero on the last
-        ``block_len`` training days.
+        ``block_len`` training days, and on the forecast days constant within each forecast block.
     """
     block = block_index(horizon, block_len, n_blocks)
     with _scope(name):
@@ -167,9 +172,11 @@ def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int
         else:
             walk = jnp.zeros((1, *jnp.shape(scale)))
         if horizon.future > 0:
-            with numpyro.plate(f"{name}/future_blocks", 1, dim=-2):
+            n_future = -(-horizon.future // block_len)
+            with numpyro.plate(f"{name}/future_blocks", n_future, dim=-2):
                 future = numpyro.sample("future", dist.Normal(0.0, scale))
-            walk = jnp.concatenate([walk, future], axis=0)
+            # Forecast block k moves on from the one before it, starting at the origin's 0.
+            walk = jnp.concatenate([walk, jnp.cumsum(future, 0)], axis=0)
     return walk[block]
 
 
