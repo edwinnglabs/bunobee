@@ -1,4 +1,4 @@
-"""Tests of the model classes: the ``Forecaster`` contract, ``DLT`` and ``SSP``.
+"""Tests of the model classes: the ``Forecaster`` contract, ``DLT``, ``SSP`` and ``SeedEnsemble``.
 
 The classes are shells over functions that have their own tests, so the main checks here are equivalences: ``DLT``
 must reproduce ``run_dlt_model`` / ``make_inference`` exactly, and ``SSP`` must reproduce the NUTS model the
@@ -8,6 +8,7 @@ inference methods themselves are tested in ``test_inference.py``.
 
 from __future__ import annotations
 
+import copy
 import functools
 
 import jax
@@ -20,7 +21,7 @@ import xarray as xr
 from numpyro import distributions as dist
 from numpyro.infer import MCMC, NUTS
 
-from bunobee.models.base import Forecaster, NotFittedError
+from bunobee.models.base import Forecaster, NotFittedError, SeedEnsemble
 from bunobee.models.inference import MAP, SVI
 from bunobee.models.inference import NUTS as NUTSInference
 from bunobee.models.dlt import DLT, make_inference, run_dlt_model
@@ -618,3 +619,89 @@ class TestSSPUserFilter:
     def test_filter_of_another_type_raises(self):
         with pytest.raises(TypeError, match="FilterSpec"):
             SSP(_prior(), filter=kalman_filter_1d_st)
+
+
+# ---------------------------------------------------------------------------
+# SeedEnsemble
+# ---------------------------------------------------------------------------
+
+ENSEMBLE_SVI = SVI(steps=100, num_draws=10)
+
+
+def _ensemble_cases(panel, dlt_y):
+    """Per model class: the unfitted model, its ``fit`` arguments and its ``predict`` arguments."""
+    y, Z = panel
+    return {
+        "dlt": (DLT(0.5, 0.5, 0.8, inference=ENSEMBLE_SVI), (dlt_y,), {"end_step": len(dlt_y) + HORIZON}),
+        "ssp": (
+            SSP(_prior(), filter="linear", inference=ENSEMBLE_SVI),
+            (y[:N_STEPS], Z[:N_STEPS]),
+            {"Z_future": Z[N_STEPS:]},
+        ),
+    }
+
+
+class TestSeedEnsemble:
+    @pytest.mark.parametrize("name", ["dlt", "ssp"])
+    def test_pools_the_draws_of_every_fit(self, panel, dlt_y, name):
+        model, fit_args, predict_kwargs = _ensemble_cases(panel, dlt_y)[name]
+        ensemble = SeedEnsemble(model, seeds=[4, 7, 9]).fit(*fit_args)
+        assert not model.is_fitted
+        pooled = ensemble.predict(**predict_kwargs, seed=2)
+
+        n = ENSEMBLE_SVI.num_draws
+        assert pooled["forecast_samples"].dims == ("sample", "time", "series")
+        assert pooled.sizes["sample"] == 3 * n
+        np.testing.assert_array_equal(pooled["sample"].values, np.arange(3 * n))
+        np.testing.assert_array_equal(pooled["fit_seed"].values, np.repeat([4, 7, 9], n))
+        for i, (seed, member) in enumerate(zip([4, 7, 9], ensemble.members_)):
+            alone = copy.deepcopy(model).fit(*fit_args, seed=seed)
+            xr.testing.assert_identical(member.idata_, alone.idata_)
+            block = pooled.isel(sample=slice(i * n, (i + 1) * n)).drop_vars(["sample", "fit_seed"])
+            xr.testing.assert_identical(block, alone.predict(**predict_kwargs, seed=2 + i).drop_vars("sample"))
+        first, second = (pooled["forecast_samples"].isel(sample=slice(k * n, (k + 1) * n)).values for k in (0, 1))
+        assert not np.array_equal(first, second)
+
+    def test_an_int_is_the_first_seeds(self, dlt_y):
+        ensemble = SeedEnsemble(DLT(0.5, 0.5, 0.8, inference=MAP(steps=20)), seeds=2)
+        assert ensemble.seeds == (0, 1)
+        assert not ensemble.is_fitted
+        ensemble.fit(dlt_y)
+        assert ensemble.is_fitted and len(ensemble.members_) == 2
+
+    def test_failed_refit_keeps_the_previous_fits(self, dlt_y, monkeypatch):
+        ensemble = SeedEnsemble(DLT(0.5, 0.5, 0.8, inference=MAP(steps=20)), seeds=2).fit(dlt_y)
+        before = ensemble.members_
+        fit = DLT.fit
+
+        def _second_fails(self, *args, seed, **kwargs):
+            if seed == 1:
+                raise RuntimeError("fit failed")
+            return fit(self, *args, seed=seed, **kwargs)
+
+        monkeypatch.setattr(DLT, "fit", _second_fails)
+        with pytest.raises(RuntimeError, match="fit failed"):
+            ensemble.fit(dlt_y)
+        assert ensemble.members_ is before
+
+    def test_predict_before_fit_raises(self):
+        with pytest.raises(NotFittedError, match="fit"):
+            SeedEnsemble(DLT(0.5, 0.5, 0.8)).predict(end_step=30)
+
+    def test_seed_in_fit_raises(self, dlt_y):
+        with pytest.raises(TypeError, match="seed"):
+            SeedEnsemble(DLT(0.5, 0.5, 0.8)).fit(dlt_y, seed=1)
+
+    @pytest.mark.parametrize("seeds", [0, -1, [], [1, 1], [0, 1.5], "012", True, None], ids=str)
+    def test_bad_seeds_raise(self, seeds):
+        with pytest.raises(ValueError, match="seeds"):
+            SeedEnsemble(DLT(0.5, 0.5, 0.8), seeds=seeds)
+
+    def test_non_forecaster_raises(self):
+        with pytest.raises(TypeError, match="Forecaster"):
+            SeedEnsemble(object())
+
+    def test_exported_from_models(self):
+        import bunobee.models
+
+        assert bunobee.models.SeedEnsemble is SeedEnsemble

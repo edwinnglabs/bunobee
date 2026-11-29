@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.models.SeedEnsemble(model, seeds=3)` fits a copy of any `Forecaster` per seed and pools their forecast
+  draws (#195). `fit` and `predict` take the model's own arguments; the ensemble sets each fit's seed, and member `i`
+  forecasts with seed `seed + i`. The forecast concatenates every member's draws along `sample`, so
+  `forecast_samples` keeps its `(sample, time, series)` dims, with `sample` renumbered and a `fit_seed` coord naming
+  the fit of each draw. The fits are kept on `members_`. On a synthetic count panel, the seed-to-seed sd of a
+  `HierarchicalCount` forecast quantile is several times smaller for three pooled SVI fits than for one.
 - `BlockWalk(pool_by=, pool_scale=)` lets the level walk of `HierarchicalCount` be shared by the groups of a
   hierarchy level (#194). The walk of series `i` is then the walk of its group plus its own, each zero on the last
   training block and with its own `HalfNormal` step scale. The shared walk moves the group's series together in
