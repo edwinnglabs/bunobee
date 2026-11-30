@@ -3,8 +3,13 @@
 Every model is configured at construction, fitted with :meth:`Forecaster.fit` and forecast with
 :meth:`Forecaster.predict`. What the models share lives here: fitting the model's NumPyro model with its inference
 method (see :mod:`bunobee.models.inference`), keeping the posterior as an ``xr.Dataset`` on ``idata_`` and what the
-method leaves behind on ``mcmc_`` (NUTS) or ``guide_`` / ``params_`` / ``losses_`` (SVI, MAP), and refusing to
-forecast before a fit.
+method leaves behind on ``mcmc_`` (NUTS) or ``guide_`` / ``params_`` / ``losses_`` (SVI, MAP), refusing to
+forecast before a fit, and the time layout of every forecast.
+
+Every forecast's ``time`` coordinate counts steps from the training start: ``0 .. T-1`` are the ``T`` training steps
+and ``T .. T+h-1`` the ``h`` forecast steps, whichever model made it. A boolean ``in_sample`` coordinate along
+``time`` marks the training steps, so an in-sample fit lines up with a forecast, and two models' forecasts with each
+other, by their labels.
 
 The numerical core stays functional. The filters in :mod:`bunobee.models.ssp` and the recursion in
 :mod:`bunobee.models.dlt` are pure JAX functions, so ``jit``, ``vmap`` and ``grad`` work on them unchanged, and a
@@ -40,6 +45,9 @@ __all__ = [
 ]
 
 SAMPLE_DIM = "sample"
+TIME_DIM = "time"
+#: The boolean coordinate along ``time`` that is ``True`` on the training steps of a forecast.
+IN_SAMPLE_COORD = "in_sample"
 
 
 class NotFittedError(RuntimeError):
@@ -55,7 +63,8 @@ class Forecaster(ABC):
     - :meth:`fit`, with the model's own data arguments. It turns them into the model's inputs and hands those to
       :meth:`_fit`, which runs the inference method and stores the posterior.
     - :meth:`_to_idata`, which turns the chain-grouped samples into the posterior ``xr.Dataset``.
-    - :meth:`predict`, the forecast from the stored posterior.
+    - :meth:`predict`, the forecast from the stored posterior. It passes its dataset through :meth:`_with_time`, so
+      ``time`` counts steps from the training start and ``in_sample`` marks the training steps.
 
     It may also override :meth:`_init_strategy`, by default NumPyro's ``init_to_uniform``, and declare
     :attr:`inference_methods` and :attr:`series_plate`.
@@ -86,6 +95,7 @@ class Forecaster(ABC):
         self.inference = inference
         self._idata: xr.Dataset | None = None
         self._posterior: Posterior | None = None
+        self._n_train: int | None = None
 
     def _check_inference(self, inference: Inference) -> None:
         name = type(self).__name__
@@ -137,23 +147,56 @@ class Forecaster(ABC):
         self,
         inputs: Mapping[str, Any],
         *,
+        n_train: int,
         mcmc_args: Mapping[str, Any] | None,
         seed: int,
         context: Mapping[str, Any] | None = None,
     ) -> Forecaster:
         """Fit :meth:`model` to ``inputs`` with the model's inference, then store the posterior.
 
-        ``mcmc_args``, when given, is put on top of the model's ``NUTS`` settings for this fit only, and is an error
-        under any other inference. ``context`` holds what :meth:`_to_idata` needs beyond the model's inputs, e.g.
-        coordinate labels. The posterior is stored only once the fit and :meth:`_to_idata` both succeed, so a failed
-        refit keeps the previous fit.
+        ``n_train`` is the number of training steps, kept as :attr:`n_train_` for :meth:`_with_time`. ``mcmc_args``,
+        when given, is put on top of the model's ``NUTS`` settings for this fit only, and is an error under any other
+        inference. ``context`` holds what :meth:`_to_idata` needs beyond the model's inputs, e.g. coordinate labels.
+        The posterior is stored only once the fit and :meth:`_to_idata` both succeed, so a failed refit keeps the
+        previous fit.
         """
         inference = self._inference_for(mcmc_args)
         posterior = inference.run(self, inputs, jax.random.PRNGKey(seed))
         idata = self._to_idata(posterior.samples, inputs, dict(context or {}))
         idata = idata.assign_attrs(inference=posterior.method)
-        self._posterior, self._idata = posterior, idata
+        self._posterior, self._idata, self._n_train = posterior, idata, int(n_train)
         return self
+
+    @property
+    def n_train_(self) -> int:
+        """The number of training steps of the last :meth:`fit`."""
+        if self._n_train is None:
+            raise NotFittedError(f"{type(self).__name__} is not fitted yet; call fit() first")
+        return self._n_train
+
+    def _with_time(self, forecast: xr.Dataset, *, in_sample: bool = False) -> xr.Dataset:
+        """Label the ``time`` dim of a forecast by steps from the training start, and mark the training steps.
+
+        Parameters
+        ----------
+        forecast : xr.Dataset
+            A forecast with a ``time`` dim, its steps in order.
+        in_sample : bool
+            Whether the forecast's first step is the first training step. By default ``False``: it is the first step
+            after the training end.
+
+        Returns
+        -------
+        xr.Dataset
+            ``forecast`` with ``time`` coords ``start .. start + n - 1`` for its ``n`` steps, where ``start`` is 0 with
+            ``in_sample`` and :attr:`n_train_` without, and a boolean ``in_sample`` coord along ``time`` that is
+            ``True`` before :attr:`n_train_`. After ``T`` training steps, an ``h``-step forecast has ``time``
+            ``T .. T+h-1`` and ``in_sample`` all ``False``.
+        """
+        n_train = self.n_train_
+        start = 0 if in_sample else n_train
+        time = start + np.arange(forecast.sizes[TIME_DIM])
+        return forecast.assign_coords({TIME_DIM: time, IN_SAMPLE_COORD: (TIME_DIM, time < n_train)})
 
     @property
     def is_fitted(self) -> bool:

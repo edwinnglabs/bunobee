@@ -399,7 +399,9 @@ class SSP(Forecaster):
             # None keeps the filter bitwise identical to the unmasked one when nothing is missing.
             "mask": None if observed.all() else jnp.asarray(observed),
         }
-        self._fit(inputs, mcmc_args=mcmc_args, seed=seed, context={"n_steps": n_steps, "n_series": n_series})
+        self._fit(
+            inputs, n_train=n_steps, mcmc_args=mcmc_args, seed=seed, context={"n_steps": n_steps, "n_series": n_series}
+        )
         self._single_series = single
         return self
 
@@ -451,8 +453,8 @@ class SSP(Forecaster):
         """Forecast the fitted posterior with the filter spec's ``forecast``, else ``forecast_ssp``.
 
         With ``filter_spec.forecast`` set, ``predict`` returns what that callable returns for
-        ``(idata_, Z_future, method=..., noise_embed=..., transform_callback=..., seed=...)``; see
-        :class:`SspForecast`. Otherwise it is :func:`~bunobee.models.ssp.forecast.forecast_ssp` with the spec's
+        ``(idata_, Z_future, method=..., noise_embed=..., transform_callback=..., seed=...)``, with its ``time``
+        labelled as below; see :class:`SspForecast`. Otherwise it is :func:`~bunobee.models.ssp.forecast.forecast_ssp` with the spec's
         ``link``, a random-walk state with Gaussian observation noise.
 
         Parameters
@@ -473,14 +475,16 @@ class SSP(Forecaster):
         -------
         xr.Dataset
             ``forecast_samples`` and ``mu_samples`` (plus ``eps_samples`` with ``noise_embed``), dims
-            ``(sample, time, series)``.
+            ``(sample, time, series)``. ``time`` counts steps from the training start, so after ``T`` training steps
+            it is ``T .. T+horizon-1``, and the boolean ``in_sample`` coord along it is all ``False``. A spec's
+            ``forecast`` gets the same labels on whatever it returns.
         """
         Z_future = np.asarray(Z_future, dtype=float)
         if self._single_series and Z_future.ndim == 2:
             Z_future = Z_future[:, None, :]
         spec = self.filter_spec
         if spec.forecast is not None:
-            return spec.forecast(
+            forecast = spec.forecast(
                 self.idata_,
                 Z_future,
                 method=method,
@@ -488,16 +492,18 @@ class SSP(Forecaster):
                 transform_callback=transform_callback,
                 seed=seed,
             )
-        return forecast_ssp(
-            self.idata_,
-            Z_future,
-            method=method,
-            link=spec.link,
-            exponent=self.exponent,
-            noise_embed=noise_embed,
-            transform_callback=transform_callback,
-            seed=seed,
-        )
+        else:
+            forecast = forecast_ssp(
+                self.idata_,
+                Z_future,
+                method=method,
+                link=spec.link,
+                exponent=self.exponent,
+                noise_embed=noise_embed,
+                transform_callback=transform_callback,
+                seed=seed,
+            )
+        return self._with_time(forecast)
 
 
 def _resolve_filter(filter: str | FilterSpec) -> FilterSpec:

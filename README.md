@@ -178,7 +178,9 @@ prior from the prior's `sigma_q` block. The filter name fixes the positivity mec
 `forecast_ssp` link. `DLT` gives the same posterior as `run_dlt_model` and forecasts with the hyperparameters it was
 fitted with. Both `predict`s return `forecast_samples` and `mu_samples` (plus `eps_samples` with `noise_embed`) as
 `(sample, time, series)` over the horizon; a `DLT` forecast is one series, and `in_sample=True` adds the training
-steps. The posterior is on `idata_` and the sampler on `mcmc_`:
+steps. Every model's `time` counts steps from the training start, so after `T` training steps a forecast's `time` is
+`T, T+1, ...`, and a boolean `in_sample` coordinate marks the training steps. The posterior is on `idata_` and the
+sampler on `mcmc_`:
 
 ```python
 import numpy as np

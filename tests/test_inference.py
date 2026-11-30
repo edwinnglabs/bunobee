@@ -52,7 +52,7 @@ class Pooled(Forecaster):
                 numpyro.sample("obs", dist.Normal(mu + alpha, 0.5), obs=y[:, idx])
 
     def fit(self, y: np.ndarray, *, mcmc_args=None, seed: int = 0) -> Pooled:
-        return self._fit({"y": jnp.asarray(y)}, mcmc_args=mcmc_args, seed=seed)
+        return self._fit({"y": jnp.asarray(y)}, n_train=y.shape[0], mcmc_args=mcmc_args, seed=seed)
 
     def _to_idata(self, samples, inputs, context) -> xr.Dataset:
         dims = {"mu": ("chain", "draw"), "alpha": ("chain", "draw", "series"), "level": ("chain", "draw", "series")}

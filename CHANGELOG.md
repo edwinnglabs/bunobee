@@ -201,6 +201,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (since 0.0.7.dev2):** every forecast's `time` coordinate counts steps from the training start, whichever
+  model made it (#208). After `T` training steps, an `h`-step forecast of `SSP`, `DLT` or `HierarchicalCount` has
+  `time` `T .. T+h-1` instead of `0 .. h-1`, and `DLT.predict(..., in_sample=True)` has `0 .. end_step-1`. A new
+  boolean `in_sample` coordinate along `time` is `True` on the training steps, so an in-sample fit lines up with a
+  forecast, and two models' forecasts with each other, by their labels. `aggregate_draws`, `draw_quantiles`,
+  `reorder_draws` and `SeedEnsemble` keep both coordinates. `Forecaster.n_train_` is the number of training steps of
+  the last fit, and a subclass passes it to `_fit(..., n_train=)` and labels its forecast with `_with_time`. The
+  functions `forecast_ssp` and `make_inference` keep their own `time` labels.
 - `block_walk` takes one future step per block of the horizon, `ceil(future / block_len)` of them, each moving on
   from the one before (#193). The forecast of `HierarchicalCount` with a `BlockWalk` level therefore spreads out with
   the horizon: a 56-day forecast of 28-day blocks has two steps, the second block twice the walk's variance of the
