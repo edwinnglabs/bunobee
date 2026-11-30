@@ -15,16 +15,18 @@ from __future__ import annotations
 
 import logging
 
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pandas as pd
 import pytest
 import xarray as xr
+from numpyro import handlers
 
 from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
 from bunobee.hierarchy import M5_INTERVALS
 from bunobee.models.base import NotFittedError, SeedEnsemble
-from bunobee.models.blocks import stockout_gate
+from bunobee.models.blocks import Horizon, stockout_gate
 from bunobee.models.count import (
     DEFAULT_STEPS,
     DEFAULT_SUBSAMPLE,
@@ -174,6 +176,66 @@ class TestPooledPanel:
         draws = fitted.predict(gate_future=gate, num_draws=50)["forecast_samples"].values
         assert (draws[:, :, :5] == 0).all()
         assert draws[:, :, 5:].sum() > 0
+
+    def test_in_sample_draws_track_the_fitted_mean(self, fitted, panel):
+        forecast = fitted.predict(horizon=FUTURE, num_draws=400, chunk=64, in_sample=True, seed=3)
+        draws = forecast["forecast_samples"]
+        assert draws.shape == (400, N_OBS + FUTURE, N_SERIES)
+        np.testing.assert_array_equal(forecast["time"].values, np.arange(N_OBS + FUTURE))
+        np.testing.assert_array_equal(forecast["in_sample"].values, np.arange(N_OBS + FUTURE) < N_OBS)
+        values = draws.values[:, :N_OBS]
+        assert (values >= 0).all() and np.all(values == np.round(values))
+        # The training days' draws average to the mean of the fitted model, its terms at each posterior draw.
+        draw_mean, fitted_mean = values.mean(axis=0), _fitted_mean(fitted)
+        assert abs(draw_mean.mean() / fitted_mean.mean() - 1.0) < 0.02
+        assert np.abs(draw_mean / fitted_mean - 1.0).mean() < 0.05
+        assert np.corrcoef(draw_mean.ravel(), fitted_mean.ravel())[0, 1] > 0.95
+        # The fitted mean follows the simulated one, and the draws' 90% interval covers about 90% of the counts.
+        assert np.corrcoef(fitted_mean.ravel(), panel["mean"][:N_OBS].ravel())[0, 1] > 0.9
+        low, high = np.quantile(values, [0.05, 0.95], axis=0)
+        assert 0.85 < ((panel["y"] >= low) & (panel["y"] <= high)).mean() < 0.97
+
+    def test_in_sample_keeps_the_forecast_draw_for_draw(self, fitted):
+        kwargs = {"horizon": FUTURE, "num_draws": 120, "chunk": 50, "seed": 5}
+        forecast = fitted.predict(**kwargs)
+        with_fit = fitted.predict(**kwargs, in_sample=True)
+        xr.testing.assert_identical(with_fit.sel(time=forecast["time"]), forecast)
+
+    def test_in_sample_alone_and_the_training_gate(self, panel):
+        y = panel["y"][:, :8]
+        gate = np.ones_like(y)
+        gate[:30, :2] = 0.0
+        model = _small(level=Level(walk=BlockWalk(block=28, n_blocks=4)), components=[Seasonal(7)])
+        model.fit(y, gate=gate)
+        fit_alone = model.predict(horizon=0, num_draws=40, in_sample=True)
+        assert fit_alone.sizes == {"sample": 40, "time": N_OBS, "series": 8}
+        assert fit_alone["in_sample"].values.all()
+        # The training gate of fit holds for the in-sample draws.
+        assert (fit_alone["forecast_samples"].values[:, :30, :2] == 0).all()
+        assert fit_alone["forecast_samples"].values[:, 30:, :2].sum() > 0
+        with pytest.raises(ValueError, match="in_sample=True"):
+            model.predict(horizon=0)
+
+
+def _fitted_mean(model: HierarchicalCount) -> np.ndarray:
+    """The posterior mean of the fitted model's mean on the training days, ``(n_obs, n_series)``, read off ``"y"``."""
+    fitted = model._fitted
+    inputs = {
+        "y": jnp.zeros((fitted["n_obs"], fitted["n_series"]), dtype=jnp.int32),
+        "gate": jnp.asarray(fitted["gate"]),
+        "offset": jnp.asarray(fitted["offset"]),
+        "covariates": {key: jnp.asarray(value) for key, value in fitted["covariates"].items()},
+        "horizon": Horizon(fitted["n_obs"]),
+        "terms": fitted["terms"],
+        "bounds": fitted["bounds"],
+    }
+    idata = model.idata_.stack(sample=("chain", "draw"))
+    total = 0.0
+    for i in range(idata.sizes["sample"]):
+        draw = {name: idata[name].isel(sample=i).transpose(*model.idata_[name].dims[2:]).values for name in idata}
+        trace = handlers.trace(handlers.substitute(handlers.seed(model.model, 0), data=draw)).get_trace(**inputs)
+        total = total + np.asarray(trace["y"]["fn"].mean)
+    return total / idata.sizes["sample"]
 
 
 def test_forecast_spreads_out_over_the_blocks_of_the_horizon():
@@ -466,6 +528,17 @@ class TestAllComponents:
         forecast = model.predict(future, num_draws=40, chunk=16)
         assert forecast["forecast_samples"].shape == (40, self.FUTURE, self.N_SERIES)
         assert np.isfinite(forecast["forecast_samples"].values).all()
+
+    def test_in_sample_reads_the_training_covariates_and_gate(self, model):
+        future = _calendar(self.FUTURE, start=self.N_OBS)
+        forecast = model.predict(future, num_draws=40, chunk=16, in_sample=True)
+        draws = forecast["forecast_samples"].values
+        assert draws.shape == (40, self.N_OBS + self.FUTURE, self.N_SERIES)
+        assert np.isfinite(draws).all()
+        # The gate of fit, with the NaN days gated too, holds on the training days.
+        assert (draws[:, : self.N_OBS][:, model._fitted["gate"] == 0] == 0).all()
+        forecast_only = model.predict(future, num_draws=40, chunk=16)["forecast_samples"].values
+        np.testing.assert_array_equal(draws[:, self.N_OBS :], forecast_only)
 
     def test_predict_rejects_an_event_unseen_in_training(self, model):
         future = _calendar(self.FUTURE, start=self.N_OBS)

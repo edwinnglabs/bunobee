@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HierarchicalCount.predict(..., in_sample=True)` puts count draws of the training days in front of the forecast
+  (#210): posterior predictive draws of the fitted model, from the fitted terms (the walk's and the shocks' training
+  sites included) and the gate of `fit`, so a fit can be checked against its training counts. `time` is then
+  `0 .. T+h-1` with `in_sample` `True` on the `T` training days, and `horizon=0` gives the in-sample draws alone.
+  The forecast days are the draws of `in_sample=False` with the same seed, draw for draw: the training days' counts
+  come from a NumPy generator of their own. `fit` now keeps its gate for these draws.
 - `bunobee.models.blocks.stockout_gate(y, gate=None, window=28, alpha=1e-4)` builds a gate for
   `HierarchicalCount.fit` that also drops likely stock-outs (#198). A run of consecutive listed zeros is gated out
   when, with `S` units sold on the `n` listed days within `window` days on either side of it, the Poisson-gamma
