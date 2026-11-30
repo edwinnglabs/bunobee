@@ -11,6 +11,7 @@ from bunobee.models.ssp.prior import (
     extend_states_prior_nearest,
     extend_states_prior_smoothed,
 )
+from bunobee.models.ssp.state_space import StateSpace
 from bunobee.models.ssp.transforms import transform_to_ekf, transform_to_ekf_st, validate_prior
 
 __all__ = [
@@ -20,6 +21,7 @@ __all__ = [
     "SspFilter",
     "SspForecast",
     "SspPrior",
+    "StateSpace",
     "a_to_lam",
     "build_forecast_design",
     "combine_states_priors",
