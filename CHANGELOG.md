@@ -13,6 +13,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.models.blocks.stockout_gate(y, gate=None, window=28, alpha=1e-4)` builds a gate for
+  `HierarchicalCount.fit` that also drops likely stock-outs (#198). A run of consecutive listed zeros is gated out
+  when, with `S` units sold on the `n` listed days within `window` days on either side of it, the Poisson-gamma
+  chance `(n / (n + L)) ** (S + 1/2)` of `L` zeros is below `alpha`. The check repeats without the runs already
+  gated, so two stock-outs close together do not hide each other. It returns a float gate with the shape of `y`,
+  keeping the given `gate` elsewhere and 0 on NaN days. On a synthetic panel it flags every injected stock-out and
+  none of the zeros of the intermittent series, and a fit with its gate recovers the level at the origin that
+  stock-outs reaching the origin had pulled down by more than a factor of e.
+- `bunobee.reorder_draws(draws, template, seed=0)`, a Schaake shuffle that gives forecast draws the cross-series
+  dependence of a template, after the model and for any model (#197). For each step and series it sorts the draws and
+  places them at the ranks of the template's samples, e.g. past windows of the actuals with the draws' `(sample, time,
+  series)` shape, so the sums up a `Hierarchy` spread as the series moved together in history. Each series' draws
+  keep their values, so `level_scores` at the bottom level is unchanged. Ties in the template are broken at random by
+  `seed`. It takes an array, a `DataArray` or the dataset `predict` returns and gives back the same; coords along
+  `sample` other than `sample`, such as `SeedEnsemble`'s `fit_seed`, are dropped. On a panel whose series have
+  correlation 0.6, independent draws reordered to a correlated template give the total the template's spread, and its
+  95% interval covers near its nominal rate instead of about 60%.
+- `SVI(stratify_by=, average_last=)` and the same options on `MAP` (#196). `stratify_by`, a level of the model's
+  hierarchy by name or a `Level`, draws each step's `subsample` series from every group of the level, at least one
+  per group and otherwise in proportion to the group's size, so a small group is in every minibatch when the
+  subsample is at least the number of groups. It needs `subsample`, and a level name needs a model with a
+  `hierarchy=`; both raise a clear error otherwise. `average_last=n` keeps the guide parameters averaged over the last
+  `n` steps instead of those of the last step, and draws the posterior at them, so the noise of the final steps does
+  not pass into it. The defaults, `None`, keep today's fits at the same seed.
+- `bunobee.models.SeedEnsemble(model, seeds=3)` fits a copy of any `Forecaster` per seed and pools their forecast
+  draws (#195). `fit` and `predict` take the model's own arguments; the ensemble sets each fit's seed, and member `i`
+  forecasts with seed `seed + i`. The forecast concatenates every member's draws along `sample`, so
+  `forecast_samples` keeps its `(sample, time, series)` dims, with `sample` renumbered and a `fit_seed` coord naming
+  the fit of each draw. The fits are kept on `members_`. On a synthetic count panel, the seed-to-seed sd of a
+  `HierarchicalCount` forecast quantile is several times smaller for three pooled SVI fits than for one.
+- `BlockWalk(pool_by=, pool_scale=)` lets the level walk of `HierarchicalCount` be shared by the groups of a
+  hierarchy level (#194). The walk of series `i` is then the walk of its group plus its own, each zero on the last
+  training block and with its own `HalfNormal` step scale. The shared walk moves the group's series together in
+  training and over the forecast, one step per block of the horizon, so its uncertainty survives the sum up the
+  hierarchy. Its sites are `"<name>/group_walk_scale"`, `"<name>/group_walk/step"` and, forecasting,
+  `"<name>/group_walk/future"`. On a panel whose level moves with its group, the total's intervals cover close to
+  their nominal rate with it and far below without. `pool_by=None`, the default, keeps the sites and draws of the
+  walk per series.
+- `bunobee.level_scores(draws, actual, hierarchy, quantiles, intervals=, history=, weights=)` scores forecast draws
+  at every level of a `Hierarchy` (#192). It takes the `(sample, time, series)` draws of `SSP.predict`, `DLT.predict`
+  and `HierarchicalCount.predict` as they are, sums them and the actuals up each level, and returns an `xr.Dataset`
+  with `pinball` `(level, quantile)`, the pinball loss of each quantile averaged over the steps and groups, and
+  `coverage` `(level, interval)`, the fraction of actuals inside each central interval. `history`, the in-sample
+  actuals, scales each group's loss by its mean absolute one-step change from its first nonzero value, and `weights`,
+  one per series, weighs the groups by their summed weight, as in M5's WSPL. The defaults are M5's nine quantiles and
+  its 50%, 67%, 95% and 99% intervals.
 - `SSP(filter=FilterSpec(...))` fits with a filter of your own without editing the global `FILTERS` (#175). The
   filter's call is written down as the `SspFilter` protocol. The optional `FilterSpec.forecast`, an `SspForecast`,
   replaces `forecast_ssp` in `SSP.predict`, so a filter with other state dynamics or another observation model is
@@ -155,6 +201,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `block_walk` takes one future step per block of the horizon, `ceil(future / block_len)` of them, each moving on
+  from the one before (#193). The forecast of `HierarchicalCount` with a `BlockWalk` level therefore spreads out with
+  the horizon: a 56-day forecast of 28-day blocks has two steps, the second block twice the walk's variance of the
+  first. `block_index` numbers the forecast blocks `n_blocks`, `n_blocks + 1`, … instead of putting every forecast
+  day in block `n_blocks`. A horizon of at most one block keeps the sites, shapes and draws of before at the same
+  seed.
 - **Breaking (since 0.0.7.dev2):** `DLT.predict` returns the layout of `SSP.predict` (#183): `forecast_samples` and
   `mu_samples` (plus `eps_samples` with `noise_embed`) with dims `(sample, time, series)` over the horizon only, with
   a `series` dim of size 1 and `time` counted from 0 at the first step after the train end. So `aggregate_draws` and

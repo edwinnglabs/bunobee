@@ -251,7 +251,14 @@ class BlockWalk:
     """The walk of the level: a random walk over blocks of ``block`` days, zero on the last training block.
 
     See :func:`~bunobee.models.blocks.block_walk`. A step's scale is ``HalfNormal(scale)``, one per group of
-    ``scale_by``.
+    ``scale_by``. A forecast takes one more step per ``block`` days of the horizon, so a forecast of 56 days with
+    28-day blocks takes two and is more uncertain in its second block than in its first.
+
+    With ``pool_by`` the walk of series ``i`` is the walk of its group plus its own: each group of ``pool_by`` draws
+    one walk over the same blocks, shared by its series, with steps of scale ``HalfNormal(pool_scale)``, one for all
+    the groups. A level move shared by a store or a department then has a term of its own, and so does its forecast:
+    the draws of the series of a group move together, and their sum up the hierarchy keeps the walk's uncertainty
+    instead of averaging it out. ``pool_by=None``, the default, gives each series its own walk only.
 
     Parameters
     ----------
@@ -260,20 +267,26 @@ class BlockWalk:
     n_blocks : int
         Training blocks; the days before them share the first. By default 13, a year of 28-day blocks.
     scale_by : str | Level | None
-        The level whose groups share the step scale; ``None`` for one for all.
+        The level whose groups share the step scale of the series' own walks; ``None`` for one for all.
     scale : float
-        Scale of the ``HalfNormal`` prior on the step scale, by default 0.3.
+        Scale of the ``HalfNormal`` prior on the step scale of the series' own walks, by default 0.3.
+    pool_by : str | Level | None
+        The level whose groups share a walk, added to the series' own; by default ``None``, no shared walk.
+    pool_scale : float
+        Scale of the ``HalfNormal`` prior on the step scale of the shared walk, by default 0.3.
     """
 
     block: int = 28
     n_blocks: int = 13
     scale_by: PoolBy = None
     scale: float = 0.3
+    pool_by: PoolBy = None
+    pool_scale: float = 0.3
 
     def __post_init__(self) -> None:
         if self.block < 1 or self.n_blocks < 1:
             raise ValueError(f"BlockWalk: block and n_blocks must be at least 1, got {self.block} and {self.n_blocks}")
-        _check_positive("BlockWalk", scale=self.scale)
+        _check_positive("BlockWalk", scale=self.scale, pool_scale=self.pool_scale)
 
 
 @dataclass(frozen=True)
@@ -285,12 +298,16 @@ class Level:
     - ``anchor`` is fixed from the training counts by ``anchor``, e.g. :class:`RecentMean`;
     - ``intercept[i] ~ Normal(0, sigma)``, with ``sigma ~ HalfNormal(scale)`` per group of ``scale_by``;
     - ``shift[g] ~ Normal(0, shift_scale)`` per group of ``shift_by``, none with ``shift_by=None``;
-    - ``walk`` is :class:`BlockWalk`, zero on the last training block, none with ``walk=None``.
+    - ``walk`` is :class:`BlockWalk`, zero on the last training block, none with ``walk=None``. With the walk's
+      ``pool_by`` it is the walk of the series' group plus the series' own, both zero on the last training block.
 
-    The walk is zero at the origin, so the level there is the anchor plus the intercept and the shift.
+    The walk is zero at the origin, so the level there is the anchor plus the intercept and the shift. Over the
+    forecast it moves on by one step per block of the horizon.
 
     Sites: ``"<name>/intercept_scale"``, ``"<name>/intercept"``, ``"<name>/shift"``, ``"<name>/walk_scale"`` and the
-    walk's ``"<name>/walk/step"`` and ``"<name>/walk/future"``.
+    walk's ``"<name>/walk/step"`` and, forecasting, ``"<name>/walk/future"``, one step per forecast block. With the
+    walk's ``pool_by``, the shared walk adds ``"<name>/group_walk_scale"``, ``"<name>/group_walk/step"``, shape
+    ``(n_blocks - 1, n_groups)``, and, forecasting, ``"<name>/group_walk/future"``, ``(n_future, n_groups)``.
 
     Parameters
     ----------
@@ -335,15 +352,31 @@ class Level:
         if shift_level is not None:
             term = term + _group_effect(f"{name}/shift", dist.Normal(0.0, self.shift_scale), shift_level, ctx)
         walk_scale = None
+        group_walk = None
         if self.walk is not None:
             walk_scale = _group_scale(f"{name}/walk_scale", self.walk.scale, ctx.level(self.walk.scale_by))
             walk_scale = ctx.batch(walk_scale)
+            pool_level = ctx.level(self.walk.pool_by)
+            if pool_level is not None:
+                group_walk = self._group_walk(ctx, pool_level)
         with ctx.series:
             term = (term + numpyro.sample(f"{name}/intercept", dist.Normal(0.0, sigma)))[None]
             if self.walk is not None:
                 walk = block_walk(f"{name}/walk", walk_scale, ctx.horizon, self.walk.block, self.walk.n_blocks)
                 term = term + walk[ctx.rows]
+        if group_walk is not None:
+            term = term + group_walk[ctx.rows]
         return term
+
+    def _group_walk(self, ctx: Context, level: HierarchyLevel) -> jax.Array:
+        """The walk shared by the groups of ``level``, on every day for the batch's series, ``(duration, n_batch)``."""
+        name, walk = self.name, self.walk
+        scale = numpyro.sample(f"{name}/group_walk_scale", dist.HalfNormal(walk.pool_scale))
+        group_idx, n_groups = _group_index(level)
+        scale = scale * jnp.ones(n_groups)
+        with numpyro.plate(f"{name}/group_walk/groups", n_groups):
+            shared = block_walk(f"{name}/group_walk", scale, ctx.horizon, walk.block, walk.n_blocks)
+        return shared[:, ctx.batch(group_idx)]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -899,6 +932,7 @@ class HierarchicalCount(Forecaster):
             ``1`` on the days a series is listed (it can sell), ``0`` where its mean is structurally zero, e.g. no
             listed price or the store is closed, shape of ``y``. ``None`` lists every day. A count on a gated day is
             taken as 0. The gate also picks the days of the level's anchor.
+            :func:`~bunobee.models.blocks.stockout_gate` builds one that also drops likely stock-outs.
         mcmc_args : Mapping | None
             On top of the model's ``NUTS`` settings for this fit; only for a model fitted by NUTS.
         seed : int

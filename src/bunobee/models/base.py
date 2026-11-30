@@ -14,18 +14,32 @@ comes in as arguments and the instance holds configuration only.
 
 from __future__ import annotations
 
+import copy
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar
 
 import jax
+import numpy as np
 import xarray as xr
 from numpyro.infer import MCMC, init_to_uniform
 
 from bunobee.models.inference import DEFAULT_MCMC_ARGS, MAP, NUTS, SVI, Inference, Posterior
 
 # The inference names are re-exported so they can be imported next to ``Forecaster``.
-__all__ = ["DEFAULT_MCMC_ARGS", "Forecaster", "Inference", "MAP", "NUTS", "NotFittedError", "Posterior", "SVI"]
+__all__ = [
+    "DEFAULT_MCMC_ARGS",
+    "Forecaster",
+    "Inference",
+    "MAP",
+    "NUTS",
+    "NotFittedError",
+    "Posterior",
+    "SVI",
+    "SeedEnsemble",
+]
+
+SAMPLE_DIM = "sample"
 
 
 class NotFittedError(RuntimeError):
@@ -182,3 +196,122 @@ class Forecaster(ABC):
     def losses_(self) -> jax.Array:
         """The ELBO loss at each step of the last SVI or MAP :meth:`fit`."""
         return self._extra("losses")
+
+
+class SeedEnsemble:
+    """Fit one :class:`Forecaster` with several seeds and pool their forecast draws.
+
+    One fit depends on its seed: NUTS on its chains' start and SVI on its guide's start and optimiser noise, and a
+    mean-field guide is also often too narrow. Pooling the draws of a few fits with different seeds steadies the
+    forecast quantiles. The ensemble needs nothing from the model beyond the ``seed`` keyword of its ``fit`` and
+    ``predict``, so it works for ``SSP``, ``DLT`` and ``HierarchicalCount`` alike.
+
+    Parameters
+    ----------
+    model : Forecaster
+        The configured model. It is not fitted itself: :meth:`fit` fits a deep copy of it per seed.
+    seeds : int | Sequence[int]
+        The fit seeds: an int ``k`` for ``range(k)``, or the seeds themselves, distinct. By default 3.
+
+    Raises
+    ------
+    TypeError
+        If ``model`` is not a :class:`Forecaster`.
+    ValueError
+        If ``seeds`` is not a positive int or a non-empty sequence of distinct ints.
+
+    Examples
+    --------
+    >>> ensemble = SeedEnsemble(SSP(prior, inference=SVI()), seeds=3).fit(y, Z)  # doctest: +SKIP
+    >>> ensemble.predict(Z_future)["forecast_samples"].dims  # doctest: +SKIP
+    ('sample', 'time', 'series')
+    """
+
+    def __init__(self, model: Forecaster, seeds: int | Sequence[int] = 3) -> None:
+        if not isinstance(model, Forecaster):
+            raise TypeError(f"model must be a Forecaster, got {model!r}")
+        self.model = model
+        self.seeds = _check_seeds(seeds)
+        self._members: list[Forecaster] | None = None
+
+    def fit(self, *args: Any, **kwargs: Any) -> SeedEnsemble:
+        """Fit a copy of the model per seed, passing the arguments on to its ``fit``, and return ``self``.
+
+        The arguments are those of the model's own ``fit`` except ``seed``, which the ensemble sets. The members are
+        stored only once every fit succeeds, so a failed refit keeps the previous fits.
+
+        Raises
+        ------
+        TypeError
+            If ``seed`` is passed.
+        """
+        if "seed" in kwargs:
+            raise TypeError("the ensemble sets each fit's seed from seeds=; do not pass seed to fit()")
+        members = [copy.deepcopy(self.model).fit(*args, seed=seed, **kwargs) for seed in self.seeds]
+        self._members = members
+        return self
+
+    @property
+    def is_fitted(self) -> bool:
+        """Whether :meth:`fit` has stored the members."""
+        return self._members is not None
+
+    @property
+    def members_(self) -> list[Forecaster]:
+        """The fitted copies of the model, one per seed of :attr:`seeds`, in order."""
+        if self._members is None:
+            raise NotFittedError(f"{type(self).__name__} is not fitted yet; call fit() first")
+        return self._members
+
+    def predict(self, *args: Any, seed: int = 0, **kwargs: Any) -> xr.Dataset:
+        """Forecast with every member and concatenate their draws along ``sample``.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed on to each member's ``predict``.
+        seed : int
+            Member ``i`` forecasts with seed ``seed + i``, so the members' forecast noise is not shared. By default 0.
+
+        Returns
+        -------
+        xr.Dataset
+            The members' forecasts, each variable with a ``sample`` dim concatenated along it in the order of
+            :attr:`seeds`, so ``forecast_samples`` keeps its ``(sample, time, series)`` dims and holds the draws of
+            every fit. ``sample`` is renumbered from 0, and its ``fit_seed`` coord names the fit seed of each draw.
+
+        Raises
+        ------
+        ValueError
+            If the members' forecasts do not share their other dims and coords.
+        """
+        forecasts = [member.predict(*args, seed=seed + i, **kwargs) for i, member in enumerate(self.members_)]
+        sizes = [forecast.sizes[SAMPLE_DIM] for forecast in forecasts]
+        pooled = xr.concat(
+            [forecast.drop_vars(SAMPLE_DIM, errors="ignore") for forecast in forecasts],
+            dim=SAMPLE_DIM,
+            data_vars="minimal",
+            coords="minimal",
+            compat="equals",
+            join="exact",
+        )
+        coords = {
+            SAMPLE_DIM: np.arange(pooled.sizes[SAMPLE_DIM]),
+            "fit_seed": (SAMPLE_DIM, np.repeat(np.asarray(self.seeds), sizes)),
+        }
+        return pooled.assign_coords(coords)
+
+
+def _check_seeds(seeds: int | Sequence[int]) -> tuple[int, ...]:
+    """The fit seeds of a :class:`SeedEnsemble`: ``range(seeds)`` for an int, else the distinct ints given."""
+    if isinstance(seeds, (int, np.integer)) and not isinstance(seeds, bool):
+        if seeds < 1:
+            raise ValueError(f"seeds must be a positive int or a sequence of distinct ints, got {seeds!r}")
+        return tuple(range(int(seeds)))
+    if isinstance(seeds, (str, bytes)) or not isinstance(seeds, Sequence):
+        raise ValueError(f"seeds must be a positive int or a sequence of distinct ints, got {seeds!r}")
+    out = tuple(seeds)
+    valid = all(isinstance(seed, (int, np.integer)) and not isinstance(seed, bool) for seed in out)
+    if not out or not valid or len(set(out)) != len(out):
+        raise ValueError(f"seeds must be a positive int or a sequence of distinct ints, got {seeds!r}")
+    return tuple(int(seed) for seed in out)

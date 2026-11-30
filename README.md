@@ -254,6 +254,18 @@ map_fit = DLT(lev_sm=0.5, slp_sm=0.5, theta=0.8, inference=MAP()).fit(y_dlt)  # 
 print(svi.idata_.attrs["inference"], svi.losses_[-1])
 ```
 
+One fit depends on its seed, and a mean-field SVI guide tends to be too narrow. `SeedEnsemble` fits a copy of any
+model per seed and pools their forecast draws along `sample`, which steadies the forecast quantiles. It takes the
+model's own `fit` and `predict` arguments, minus the seed, and the forecast keeps the `(sample, time, series)` layout,
+with a `fit_seed` coord naming the fit of each draw:
+
+```python
+from bunobee.models import SeedEnsemble
+
+ensemble = SeedEnsemble(SSP(prior, inference=SVI(num_draws=200)), seeds=3).fit(y, Z)  # seeds 0, 1 and 2
+forecast = ensemble.predict(Z_future)  # forecast_samples (600, horizon, n_series)
+```
+
 ### Pooled count model for many series
 
 `HierarchicalCount` fits one negative binomial model to thousands of count series at once, by SVI on batches of
@@ -267,7 +279,7 @@ series cannot sell. `predict` returns `(sample, time, series)` count draws that 
 import numpy as np
 import pandas as pd
 
-from bunobee import Hierarchy, aggregate_draws, draw_quantiles
+from bunobee import Hierarchy, aggregate_draws, draw_quantiles, level_scores
 from bunobee.models.count import BlockWalk, GroupShocks, HierarchicalCount, Level, Regressor, Seasonal
 from bunobee.models.inference import SVI
 
@@ -287,6 +299,55 @@ model = HierarchicalCount(
 model.fit(y, {"snap": snap[:n_obs]})
 forecast = model.predict({"snap": snap[n_obs:]}, num_draws=200)  # forecast_samples (200, 28, 60)
 store_quantiles = draw_quantiles(aggregate_draws(forecast, hierarchy, "store"), [0.05, 0.5, 0.95])
+```
+
+A listed zero is taken as a real zero, so a stock-out pulls the level down and inflates the dispersion.
+`stockout_gate(y)` gates out the runs of zeros that a series' rate around them makes unlikely, and returns a gate for
+`fit` as it is. With `S` units sold on the `n` listed days within `window=28` days of a run, a run of `L` zeros goes
+when `(n / (n + L)) ** (S + 1/2)` is below `alpha=1e-4`. So a regular seller loses its stock-outs, while an
+intermittent item keeps its zeros:
+
+```python
+from bunobee.models.blocks import stockout_gate
+
+model.fit(y, {"snap": snap[:n_obs]}, gate=stockout_gate(y))  # pass an existing gate as stockout_gate(y, gate)
+```
+
+The walk above is drawn per series, so summed up the hierarchy its uncertainty averages out and the intervals of a
+store or of the total come out too narrow. `BlockWalk(pool_by="store")` adds a walk shared by the series of each
+store to their own walk, with its own step scale (`"level/group_walk_scale"`), so a level move the store's series
+share has a term of its own, in training and over the forecast. `pool_by=None`, the default, is the walk per series
+alone.
+
+A batch of series drawn at random can leave a small group out of many steps, and the fit keeps the parameters of
+the last, noisy step. `SVI(subsample=20, stratify_by="group", average_last=200)` draws each step's 20 series from every
+group of the `"group"` level, in proportion to its size, and keeps the guide parameters averaged over the last 200
+steps. Both steady the fit from seed to seed; by default neither is on.
+
+`level_scores` scores the draws against the actuals at every level of the hierarchy: the pinball loss of each
+quantile, and the coverage of each central interval, by default M5's nine quantiles and four intervals. With the
+in-sample actuals as `history` and a weight per series (e.g. its dollar sales), the pinball loss is M5's scaled and
+weighted one, so `scores["pinball"].mean("quantile")` is the WSPL of each level.
+
+```python
+y_future = rng.poisson(4.0, size=(horizon, n_series))  # the actuals over the forecast days
+scores = level_scores(forecast, y_future, hierarchy, history=y)  # pinball (level, quantile), coverage (level, interval)
+scores["coverage"].to_pandas()  # one row per level, one column per interval
+```
+
+Summed draws carry only the cross-series dependence the model builds in. `reorder_draws` fixes this after the model,
+for any model, by the Schaake shuffle: it reorders each series' draws to the ranks of a template of past windows of
+the same `(sample, time, series)` shape, so the sums up the hierarchy spread as the series moved together in history.
+Each series' draws keep their values, so its forecast distribution and its scores at the bottom level are unchanged.
+Ties in the template, such as the zeros of count series, are broken at random by `seed`.
+
+```python
+from bunobee import reorder_draws
+
+starts = rng.choice(n_obs - horizon + 1, size=200, replace=False)  # one past window per draw
+template = np.stack([y[start : start + horizon] for start in starts])  # (200, 28, 60)
+reordered = reorder_draws(forecast, template)  # forecast_samples (200, 28, 60), reordered per series
+scores = level_scores(reordered, y_future, hierarchy, history=y)
 ```
 
 The other terms are `DayOfMonth`, `Events` and `Fourier`. `pool_by=None`, the default, gives each series its own

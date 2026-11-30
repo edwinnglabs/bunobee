@@ -12,6 +12,8 @@ bunobee's own code for them; nothing is copied from the notebook. Two of the ide
 
 :func:`pooled_effect` adds a zero-sum categorical effect, e.g. the weekday, shared by the series of a group, and
 :func:`group_shocks` adds day-to-day shocks shared by the series of a group, zero-sum within each period.
+:func:`stockout_gate` is not a block but a check of the data: it gates out the runs of zeros, e.g. stock-outs, that
+a series' recent rate makes unlikely, so that a fit does not take them for a lower level.
 
 Conventions
 -----------
@@ -25,7 +27,8 @@ Conventions
   subsampled or not, and samples them under it. Per-series inputs (a group index, an array of scales) cover all the
   series; the block subsamples them to the plate's batch. :func:`pooled_effect` and :func:`group_shocks` sample
   group-level sites, so call them outside the series plate. :func:`block_walk` samples no plate over series; call it
-  inside the series plate with a per-series ``scale``.
+  inside the series plate with a per-series ``scale``, or inside a plate over groups with a per-group one for a walk
+  that the series of a group share.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ from bunobee.hierarchy import Level
 if TYPE_CHECKING:
     from jax import Array
 
-__all__ = ["Horizon", "block_index", "block_walk", "group_shocks", "origin_level", "pooled_effect"]
+__all__ = ["Horizon", "block_index", "block_walk", "group_shocks", "origin_level", "pooled_effect", "stockout_gate"]
 
 
 @dataclass(frozen=True)
@@ -104,7 +107,8 @@ def block_index(horizon: Horizon, block_len: int, n_blocks: int) -> Array:
     """Block of every day, numbered so that the last training block is ``n_blocks - 1``.
 
     Blocks are ``block_len`` days long and end at the forecast origin. Days earlier than ``n_blocks`` blocks before
-    the origin share block ``0``, and every forecast day is in block ``n_blocks``.
+    the origin share block ``0``. The forecast days are cut into blocks from the origin on, the last possibly partial:
+    forecast day ``f`` (``0`` the first) is in block ``n_blocks + f // block_len``.
 
     Parameters
     ----------
@@ -118,12 +122,13 @@ def block_index(horizon: Horizon, block_len: int, n_blocks: int) -> Array:
     Returns
     -------
     Array
-        Integer block of each day, shape ``(horizon.duration,)``, in ``[0, n_blocks]``.
+        Integer block of each day, shape ``(horizon.duration,)``, in ``[0, n_blocks + n_future)`` with ``n_future =
+        ceil(horizon.future / block_len)``.
     """
     if block_len < 1 or n_blocks < 1:
         raise ValueError(f"block_len and n_blocks must be at least 1, got {block_len} and {n_blocks}")
     t = jnp.arange(horizon.duration)
-    return jnp.clip((t - horizon.n_obs) // block_len + n_blocks, 0, n_blocks)
+    return jnp.maximum((t - horizon.n_obs) // block_len + n_blocks, 0)
 
 
 def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int, n_blocks: int) -> Array:
@@ -131,11 +136,14 @@ def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int
 
     The walk takes one ``Normal(0, scale)`` step between consecutive training blocks. It is pinned to zero on the
     last training block, so each earlier block is minus the sum of the steps after it, and an intercept added to the
-    walk is the level at the forecast origin. With ``horizon.future > 0`` one more step moves the forecast block.
+    walk is the level at the forecast origin. With ``horizon.future > 0`` the forecast days are cut into ``n_future =
+    ceil(horizon.future / block_len)`` blocks from the origin on, and the walk takes one more ``Normal(0, scale)`` step
+    into each: forecast block ``k`` is the sum of the first ``k + 1`` future steps, so the forecast spreads out with
+    the horizon. A horizon of at most one block takes a single step, over every forecast day.
 
     Sites: ``"<name>/step"``, shape ``(n_blocks - 1, *batch)``, and with a forecast ``"<name>/future"``, shape
-    ``(1, *batch)``, under the plates ``"<name>/blocks"`` and ``"<name>/future_blocks"`` at ``dim=-2``. ``batch`` is
-    the shape of ``scale`` and of the enclosing plates, e.g. the series plate.
+    ``(n_future, *batch)``, under the plates ``"<name>/blocks"`` and ``"<name>/future_blocks"`` at ``dim=-2``.
+    ``batch`` is the shape of ``scale`` and of the enclosing plates, e.g. the series plate.
 
     Parameters
     ----------
@@ -154,7 +162,7 @@ def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int
     -------
     Array
         The walk on every day, shape ``(horizon.duration, *batch)``: constant within a block, zero on the last
-        ``block_len`` training days.
+        ``block_len`` training days, and on the forecast days constant within each forecast block.
     """
     block = block_index(horizon, block_len, n_blocks)
     with _scope(name):
@@ -167,9 +175,11 @@ def block_walk(name: str, scale: Array | float, horizon: Horizon, block_len: int
         else:
             walk = jnp.zeros((1, *jnp.shape(scale)))
         if horizon.future > 0:
-            with numpyro.plate(f"{name}/future_blocks", 1, dim=-2):
+            n_future = -(-horizon.future // block_len)
+            with numpyro.plate(f"{name}/future_blocks", n_future, dim=-2):
                 future = numpyro.sample("future", dist.Normal(0.0, scale))
-            walk = jnp.concatenate([walk, future], axis=0)
+            # Forecast block k moves on from the one before it, starting at the origin's 0.
+            walk = jnp.concatenate([walk, jnp.cumsum(future, 0)], axis=0)
     return walk[block]
 
 
@@ -347,3 +357,91 @@ def origin_level(
     fallback, n_fallback = window_mean(y.shape[0] if fallback_days is None else fallback_days)
     mean = jnp.where(n_recent > 0, recent, jnp.where(n_fallback > 0, fallback, 0.0))
     return jnp.log(mean + floor)
+
+
+def stockout_gate(
+    y: np.ndarray,
+    gate: np.ndarray | None = None,
+    window: int = 28,
+    alpha: float = 1e-4,
+) -> np.ndarray:
+    """A gate that also drops the runs of zeros that a series' rate around them makes unlikely, e.g. stock-outs.
+
+    A run is a stretch of consecutive listed days on which a series sold nothing; a day the gate does not list, or a
+    NaN, ends it. The series' rate is taken from the listed days of the ``window`` days on either side of the run:
+    ``S`` units sold over ``n`` days. With a ``Gamma(1/2, 0)`` prior on a Poisson rate, the chance of ``L`` more days
+    of zeros is ``(n / (n + L)) ** (S + 1/2)``, and the run is gated out when that is below ``alpha``. The rate's own
+    uncertainty is part of it, so a few lucky sales in a thin window do not condemn the run after them: an item that
+    sells most days loses its long runs of zeros, while the runs an intermittent item has at its low rate stay in.
+    The runs gated out are left out of the windows of the others and the check is repeated until no more go, so two
+    stock-outs close together do not hide each other. A run at either end of ``y`` has a window on one side only; one
+    that reaches the forecast origin is gated like any other, since from the counts alone an item out of stock and
+    one gone for good look the same. A series listed on no day around a run keeps it.
+
+    The result goes to :meth:`~bunobee.models.count.HierarchicalCount.fit` as its ``gate``, so the gated days neither
+    pull the level down in the likelihood nor enter the level's anchor.
+
+    Parameters
+    ----------
+    y : np.ndarray
+        Training counts, shape ``(n_obs, n_series)``; NaN on a day a series is not listed.
+    gate : np.ndarray | None
+        The gate so far, values in ``[0, 1]``, shape of ``y``: ``0`` on the days a series cannot sell, which are in no
+        run. ``None`` lists every day.
+    window : int
+        Days on each side of a run over which its series' rate is taken, by default 28.
+    alpha : float
+        A run of zeros less likely than this is gated out, by default ``1e-4``.
+
+    Returns
+    -------
+    np.ndarray
+        The gate, float, shape of ``y``: ``gate`` (or ``1``), except ``0`` on the days of the unlikely runs and on
+        the NaN days.
+    """
+    y = np.asarray(y, dtype=np.float64)
+    if y.ndim != 2:
+        raise ValueError(f"y must be (n_obs, n_series), got shape {y.shape}")
+    gate = np.ones_like(y) if gate is None else np.asarray(gate, dtype=np.float64)
+    if gate.shape != y.shape or not np.isfinite(gate).all() or (gate < 0).any() or (gate > 1).any():
+        raise ValueError(f"gate must be finite in [0, 1] with the shape of y {y.shape}, got shape {gate.shape}")
+    if window < 1:
+        raise ValueError(f"window must be at least 1, got {window}")
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    listed = (gate > 0) & ~np.isnan(y)
+    counts = np.where(listed, y, 0.0)
+    if not np.isfinite(counts).all() or (counts < 0).any():
+        raise ValueError("y must hold non-negative counts, or NaN")
+    n_obs, n_series = y.shape
+
+    # Each series' runs of listed zeros, padded with a non-zero day at both ends: +1 on a run's first day, -1 on the
+    # day after its last. np.nonzero walks the series in order, so the starts and the ends pair up.
+    padded = np.zeros((n_series, n_obs + 2), dtype=np.int8)
+    padded[:, 1:-1] = (listed & (counts == 0)).T
+    edges = np.diff(padded, axis=1)
+    series, start = np.nonzero(edges == 1)
+    _, end = np.nonzero(edges == -1)
+    length = end - start
+    before, after = np.maximum(start - window, 0), np.minimum(end + window, n_obs)
+
+    out = np.zeros((n_obs, n_series), dtype=bool)
+    unlikely = np.zeros(series.size, dtype=bool)
+    while True:
+        # Cumulative sums from a zero row over the days still in, so that a sum over [a, b) is cum[b] - cum[a].
+        kept = listed & ~out
+        cum_y = np.concatenate([np.zeros((1, n_series)), np.cumsum(counts * kept, 0)])
+        cum_n = np.concatenate([np.zeros((1, n_series)), np.cumsum(kept, 0)])
+        sold = cum_y[start, series] - cum_y[before, series] + cum_y[after, series] - cum_y[end, series]
+        days = cum_n[start, series] - cum_n[before, series] + cum_n[after, series] - cum_n[end, series]
+        log_p = -(sold + 0.5) * np.log1p(length / np.maximum(days, 1.0))
+        now = (days > 0) & (log_p < np.log(alpha))
+        if (now == unlikely).all():
+            break
+        unlikely = now
+        # Mark the days of the unlikely runs: +1 on the first, -1 after the last, summed down the days.
+        marks = np.zeros((n_obs + 1, n_series))
+        np.add.at(marks, (start[unlikely], series[unlikely]), 1.0)
+        np.add.at(marks, (end[unlikely], series[unlikely]), -1.0)
+        out = np.cumsum(marks[:-1], 0) > 0
+    return np.where(out | ~listed, 0.0, gate)

@@ -3,6 +3,8 @@
 Each block is traced under a fixed seed and its output checked against the sites it sampled: the walk against its
 steps, the effects and shocks against their zero-sum draws and their groups. ``origin_level`` is checked against
 values worked out by hand on a toy panel, which are also what wunkui's ``recent_level`` returns on it.
+``stockout_gate`` must flag the stock-outs injected into a synthetic panel and leave the zeros of its intermittent
+series in.
 """
 
 from __future__ import annotations
@@ -20,7 +22,15 @@ from numpyro.infer.autoguide import AutoNormal
 from numpyro.optim import optax_to_numpyro
 
 from bunobee import Hierarchy
-from bunobee.models.blocks import Horizon, block_index, block_walk, group_shocks, origin_level, pooled_effect
+from bunobee.models.blocks import (
+    Horizon,
+    block_index,
+    block_walk,
+    group_shocks,
+    origin_level,
+    pooled_effect,
+    stockout_gate,
+)
 
 GROUPS = np.array([0, 1, 0, 2, 1])  # five series in three groups
 N_SERIES = GROUPS.size
@@ -48,11 +58,13 @@ def test_horizon_duration_and_validation():
 
 def test_block_index_counts_back_from_origin():
     block = np.asarray(block_index(Horizon(20, 5), block_len=4, n_blocks=3))
-    # The last 4 training days are block 2, the 4 before block 1, everything earlier block 0, the forecast block 3.
+    # The last 4 training days are block 2, the 4 before block 1, everything earlier block 0; the first 4 forecast
+    # days are block 3 and the fifth, a partial block, block 4.
     np.testing.assert_array_equal(block[16:20], 2)
     np.testing.assert_array_equal(block[12:16], 1)
     np.testing.assert_array_equal(block[:12], 0)
-    np.testing.assert_array_equal(block[20:], 3)
+    np.testing.assert_array_equal(block[20:24], 3)
+    np.testing.assert_array_equal(block[24:], 4)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -60,7 +72,7 @@ def test_block_index_counts_back_from_origin():
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("future", [0, 10])
+@pytest.mark.parametrize("future", [0, 7, 10, 20])
 def test_block_walk_ends_at_zero_and_is_constant_within_blocks(future):
     horizon, block_len, n_blocks = Horizon(60, future), 7, 4
     scale = jnp.linspace(0.5, 1.5, N_SERIES)
@@ -87,14 +99,67 @@ def test_block_walk_ends_at_zero_and_is_constant_within_blocks(future):
         np.testing.assert_allclose(days[0], -step[b:].sum(0), rtol=1e-6)
 
     if future:
-        # Exactly one more block, over every forecast day, moved by one more step.
+        # One more step per block of the forecast, the last possibly partial; each block moves on from the one before.
+        n_future = -(-future // block_len)
         future_step = np.asarray(trace["walk/future"]["value"])
-        assert future_step.shape == (1, N_SERIES)
-        np.testing.assert_allclose(walk[60:], np.broadcast_to(future_step, (future, N_SERIES)))
-        assert block.max() == n_blocks
+        assert future_step.shape == (n_future, N_SERIES)
+        assert trace["walk/future_blocks"]["args"][0] == n_future
+        assert block.max() == n_blocks + n_future - 1
+        for k in range(n_future):
+            days = walk[block == n_blocks + k]
+            assert days.shape[0] == min(block_len, future - k * block_len)
+            np.testing.assert_allclose(days, np.broadcast_to(future_step[: k + 1].sum(0), days.shape), rtol=1e-6)
     else:
         assert "walk/future" not in trace
         assert block.max() == n_blocks - 1
+
+
+def _one_step_walk(name, scale, horizon, block_len, n_blocks):
+    """``block_walk`` as it was before the forecast took a step per block: one future step for the whole horizon."""
+    block = jnp.clip((jnp.arange(horizon.duration) - horizon.n_obs) // block_len + n_blocks, 0, n_blocks)
+    with handlers.scope(prefix=name, divider="/", hide_types=["plate"]):
+        with numpyro.plate(f"{name}/blocks", n_blocks - 1, dim=-2):
+            step = numpyro.sample("step", numpyro.distributions.Normal(0.0, scale))
+        before = -jnp.flip(jnp.cumsum(jnp.flip(step, 0), 0), 0)
+        walk = jnp.concatenate([before, jnp.zeros_like(step[:1])], axis=0)
+        with numpyro.plate(f"{name}/future_blocks", 1, dim=-2):
+            future = numpyro.sample("future", numpyro.distributions.Normal(0.0, scale))
+    return jnp.concatenate([walk, future], axis=0)[block]
+
+
+@pytest.mark.parametrize("future", [1, 6, 7])
+def test_block_walk_within_one_forecast_block_is_unchanged(future):
+    """A horizon of at most one block keeps the sites, shapes and draws of the one-step walk."""
+    horizon, scale = Horizon(30, future), jnp.linspace(0.5, 1.5, N_SERIES)
+
+    def model(fn):
+        with numpyro.plate("series", N_SERIES):
+            return fn("walk", scale, horizon, 7, 3)
+
+    walk, trace = _run(model, block_walk, seed=4)
+    old_walk, old_trace = _run(model, _one_step_walk, seed=4)
+    np.testing.assert_array_equal(np.asarray(walk), np.asarray(old_walk))
+    assert list(trace) == list(old_trace)
+    for name, site in old_trace.items():
+        if site["type"] == "sample":
+            np.testing.assert_array_equal(np.asarray(trace[name]["value"]), np.asarray(site["value"]))
+        elif site["type"] == "plate":
+            assert trace[name]["args"] == site["args"]
+
+
+def test_block_walk_forecast_spreads_out_with_the_horizon():
+    """Over a 56-day forecast of 28-day blocks the walk takes two steps, so its variance doubles in the second."""
+    horizon, scale = Horizon(56, 56), 0.5
+
+    def model():
+        with numpyro.plate("draws", 4000):
+            return block_walk("walk", scale, horizon, 28, 2)
+
+    walk, trace = _run(model, seed=5)
+    assert trace["walk/future"]["value"].shape == (2, 4000)
+    var = np.asarray(walk[horizon.n_obs :]).var(axis=1)
+    np.testing.assert_allclose(var[5], scale**2, rtol=0.1)
+    np.testing.assert_allclose(var[50], 2 * scale**2, rtol=0.1)
 
 
 def test_block_walk_with_one_block_is_zero():
@@ -240,6 +305,78 @@ def test_origin_level_with_fallbacks():
 
     with pytest.raises(ValueError, match="same shape"):
         origin_level(y, gate[:, :2])
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# stockout_gate
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def test_stockout_gate_flags_injected_runs_and_leaves_intermittent_zeros():
+    rng = np.random.default_rng(0)
+    n_obs, n_regular, n_intermittent = 280, 20, 20
+    rates = np.r_[rng.uniform(2.0, 10.0, n_regular), rng.uniform(0.1, 0.6, n_intermittent)]
+    y = rng.poisson(rates, (n_obs, rates.size)).astype(float)
+    injected = np.zeros(y.shape, dtype=bool)
+    for i in range(n_regular):  # two stock-outs of 5 to 21 days in each regular series
+        for _ in range(2):
+            length = rng.integers(5, 22)
+            start = rng.integers(0, n_obs - length)
+            injected[start : start + length, i] = True
+    y[injected] = 0.0
+
+    gate = stockout_gate(y)
+    flagged = gate == 0
+    assert gate.shape == y.shape and gate.dtype == np.float64
+    assert set(np.unique(gate)) <= {0.0, 1.0}
+    assert flagged[injected].all()
+    # The intermittent series keep all their zeros; a regular one may lose the odd zero day next to a stock-out.
+    assert not flagged[:, n_regular:].any()
+    assert (flagged & ~injected).sum() <= 0.01 * (~injected[:, :n_regular]).sum()
+
+
+def test_stockout_gate_runs_ends_nan_and_the_given_gate():
+    y = np.full((60, 5), 5.0)
+    y[10:13, 0] = 0.0  # a 3-day run at a rate of 5 a day
+    y[:4, 1] = 0.0  # a run at the start, judged by the days after it
+    y[:, 2] = 0.0  # never sells: no run is unlikely
+    y[17:20, 3] = y[21:24, 3] = 0.0  # two runs, cut by a NaN day
+    y[20, 3] = np.nan
+    y[30:35, 4] = 0.0  # days the given gate already closes
+    given = np.ones_like(y)
+    given[30:35, 4] = 0.0
+    given[50, 4] = 0.5
+
+    gate = stockout_gate(y, given)
+    expected = given.copy()
+    expected[10:13, 0] = expected[:4, 1] = expected[17:24, 3] = 0.0
+    np.testing.assert_array_equal(gate, expected)
+
+    # A smaller alpha needs a longer or likelier-to-sell run: 3 days at 5 a day is about exp(-14.5).
+    assert stockout_gate(y[:, :1], alpha=1e-7)[10:13].all()
+
+
+def test_stockout_gate_repeats_until_no_run_hides_another():
+    # A 6-day run two days after a 30-day one: on a first pass the long run's zeros pull the short one's rate down.
+    y = np.full((140, 1), 2.0)
+    y[40:70] = y[72:78] = 0.0
+    np.testing.assert_array_equal(np.flatnonzero(stockout_gate(y) == 0), np.r_[40:70, 72:78])
+
+
+def test_stockout_gate_validates_its_inputs():
+    y = np.ones((10, 2))
+    with pytest.raises(ValueError, match="n_obs, n_series"):
+        stockout_gate(np.ones(10))
+    with pytest.raises(ValueError, match="gate"):
+        stockout_gate(y, np.ones((10, 3)))
+    with pytest.raises(ValueError, match="gate"):
+        stockout_gate(y, np.full(y.shape, 2.0))
+    with pytest.raises(ValueError, match="window"):
+        stockout_gate(y, window=0)
+    with pytest.raises(ValueError, match="alpha"):
+        stockout_gate(y, alpha=1.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        stockout_gate(-y)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
