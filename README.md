@@ -178,9 +178,10 @@ prior from the prior's `sigma_q` block. The filter name fixes the positivity mec
 `forecast_ssp` link. `DLT` gives the same posterior as `run_dlt_model` and forecasts with the hyperparameters it was
 fitted with. Both `predict`s return `forecast_samples` and `mu_samples` (plus `eps_samples` with `noise_embed`) as
 `(sample, time, series)` over the horizon; a `DLT` forecast is one series, and `in_sample=True` adds the training
-steps. Every model's `time` counts steps from the training start, so after `T` training steps a forecast's `time` is
-`T, T+1, ...`, and a boolean `in_sample` coordinate marks the training steps. The posterior is on `idata_` and the
-sampler on `mcmc_`:
+steps. Every `predict` takes the forecast steps only: `DLT.predict(horizon=h)`, or `covariates_future` with the `h`
+forecast rows of a regression fit, whose training covariates are kept from `fit`. Every model's `time` counts steps
+from the training start, so after `T` training steps a forecast's `time` is `T, T+1, ...`, and a boolean `in_sample`
+coordinate marks the training steps. The posterior is on `idata_` and the sampler on `mcmc_`:
 
 ```python
 import numpy as np
@@ -209,8 +210,8 @@ forecast = model.predict(Z_future, noise_embed=True)
 print(forecast["forecast_samples"].shape)  # (200, 10, 3) = (n_sample, horizon, n_series)
 
 dlt = DLT(lev_sm=0.5, slp_sm=0.5, theta=0.8).fit(y_dlt, mcmc_args={"num_warmup": 200, "num_samples": 200})
-print(dlt.predict(end_step=len(y_dlt) + 10)["forecast_samples"].shape)  # (200, 10, 1) = (n_sample, horizon, 1)
-print(dlt.predict(end_step=len(y_dlt) + 10, in_sample=True)["forecast_samples"].shape)  # (200, 30, 1) for 20 steps
+print(dlt.predict(horizon=10)["forecast_samples"].shape)  # (200, 10, 1) = (n_sample, horizon, 1)
+print(dlt.predict(horizon=10, in_sample=True)["forecast_samples"].shape)  # (200, 30, 1) for 20 training steps
 ```
 
 `filter="linear"` uses `kalman_filter_1d_st` instead, which keeps the positivity states on the natural scale and
