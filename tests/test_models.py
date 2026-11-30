@@ -162,7 +162,7 @@ class TestDLT:
         assert model.idata_["yhat"].dims == ("chain", "draw", "time")
         assert model.idata_.sizes["chain"] == 1
         assert model.idata_.attrs["inference"] == inference.name
-        forecast = model.predict(end_step=len(dlt_y) + 5)
+        forecast = model.predict(horizon=5)
         assert forecast["forecast_samples"].shape == (inference.num_draws, 5, 1)
 
     def test_fit_with_regression_matches_run_dlt_model(self, dlt_regression):
@@ -185,7 +185,7 @@ class TestDLT:
     def test_predict_is_the_horizon_of_make_inference(self, dlt_y):
         model = DLT(0.5, 0.5, 0.8).fit(dlt_y, mcmc_args=MCMC_ARGS)
         n_train = len(dlt_y)
-        forecast = model.predict(end_step=n_train + 5, noise_embed=True, seed=7)
+        forecast = model.predict(horizon=5, noise_embed=True, seed=7)
         expected = make_inference(
             jax.random.PRNGKey(7), model.idata_, 0.5, 0.5, 0.8, end_step=n_train + 5, noise_embed=True
         )
@@ -203,11 +203,14 @@ class TestDLT:
     def test_predict_with_regression_is_the_horizon_of_make_inference(self, dlt_regression):
         y, cov, scheme = dlt_regression
         model = DLT(0.5, 0.5, 0.8, regression_scheme=scheme).fit(y, cov, mcmc_args=MCMC_ARGS)
-        future = pd.concat([cov, cov.iloc[:4]], ignore_index=True)
-        forecast = model.predict(covariates_df=future, transform_callback=np.exp, seed=3)
+        covariates_future = cov.iloc[:4]
+        forecast = model.predict(covariates_future=covariates_future, transform_callback=np.exp, seed=3)
+        # make_inference takes the training covariates followed by the future ones
+        future = pd.concat([cov, covariates_future], ignore_index=True)
         expected = make_inference(
             jax.random.PRNGKey(3), model.idata_, 0.5, 0.5, 0.8, covariates_df=future, transform_callback=np.exp
         )
+        np.testing.assert_array_equal(forecast.time, len(y) + np.arange(4))
         assert set(forecast.data_vars) == {"forecast_samples", "mu_samples"}
         np.testing.assert_array_equal(
             forecast["forecast_samples"].values[..., 0], expected["forecast_samples"].values[:, len(y) :]
@@ -219,27 +222,84 @@ class TestDLT:
 
     def test_predict_in_sample_covers_every_step(self, dlt_y):
         model = DLT(0.5, 0.5, 0.8, inference=MAP(steps=50)).fit(dlt_y)
-        forecast = model.predict(end_step=len(dlt_y) + 3, in_sample=True, seed=1)
+        forecast = model.predict(horizon=3, in_sample=True, seed=1)
         expected = make_inference(jax.random.PRNGKey(1), model.idata_, 0.5, 0.5, 0.8, end_step=len(dlt_y) + 3)
         assert forecast["forecast_samples"].dims == ("sample", "time", "series")
         np.testing.assert_array_equal(forecast["forecast_samples"].values[..., 0], expected["forecast_samples"].values)
         np.testing.assert_array_equal(forecast.time, np.arange(len(dlt_y) + 3))
         np.testing.assert_array_equal(forecast["in_sample"], np.arange(len(dlt_y) + 3) < len(dlt_y))
-        in_sample_only = model.predict(end_step=len(dlt_y), in_sample=True)
+        in_sample_only = model.predict(horizon=0, in_sample=True)
         assert in_sample_only.sizes["time"] == len(dlt_y)
         assert in_sample_only["in_sample"].values.all()
 
-    @pytest.mark.parametrize("extra", [0, -3], ids=["train_end", "before_train_end"])
-    def test_predict_needs_a_horizon(self, dlt_y, extra):
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({}, "horizon is required"),
+            ({"horizon": 0}, "past the train end"),
+            ({"horizon": -3}, "non-negative"),
+            ({"horizon": 2, "conditional_response": np.zeros(22)}, r"shape \(2,\)"),
+        ],
+        ids=["missing", "zero", "negative", "conditional_response_over_every_step"],
+    )
+    def test_predict_needs_a_horizon(self, dlt_y, kwargs, match):
         model = DLT(0.5, 0.5, 0.8, inference=MAP(steps=50)).fit(dlt_y)
-        with pytest.raises(ValueError, match="past the train end"):
-            model.predict(end_step=len(dlt_y) + extra)
+        with pytest.raises(ValueError, match=match):
+            model.predict(**kwargs)
+
+    def test_predict_with_regression_in_sample_matches_make_inference(self, dlt_regression):
+        y, cov, scheme = dlt_regression
+        model = DLT(0.5, 0.5, 0.8, regression_scheme=scheme, inference=MAP(steps=50)).fit(y, cov)
+        # extra columns and another column order are fine: the regressors are picked by name
+        covariates_future = cov.iloc[:3, ::-1].assign(unused=1.0)
+        forecast = model.predict(covariates_future=covariates_future, noise_embed=True, in_sample=True, seed=2)
+        future = pd.concat([cov, cov.iloc[:3]], ignore_index=True)
+        expected = make_inference(
+            jax.random.PRNGKey(2), model.idata_, 0.5, 0.5, 0.8, covariates_df=future, noise_embed=True
+        )
+        np.testing.assert_array_equal(forecast["forecast_samples"].values[..., 0], expected["forecast_samples"].values)
+        np.testing.assert_array_equal(forecast.time, np.arange(len(y) + 3))
+        np.testing.assert_array_equal(forecast["in_sample"], np.arange(len(y) + 3) < len(y))
+
+    def test_predict_conditional_response_covers_the_forecast_steps(self, dlt_y):
+        model = DLT(0.5, 0.5, 0.8, inference=MAP(steps=50)).fit(dlt_y)
+        actuals = np.array([np.nan, dlt_y[-1] + 1.0, np.nan, np.nan])
+        forecast = model.predict(horizon=4, conditional_response=actuals, seed=6)
+        every_step = np.concatenate([np.full(len(dlt_y), np.nan), actuals])
+        expected = make_inference(
+            jax.random.PRNGKey(6), model.idata_, 0.5, 0.5, 0.8, end_step=len(dlt_y) + 4, conditional_response=every_step
+        )
+        np.testing.assert_array_equal(
+            forecast["forecast_samples"].values[..., 0], expected["forecast_samples"].values[:, len(dlt_y) :]
+        )
+        assert not np.array_equal(forecast["mu_samples"].values, model.predict(horizon=4, seed=6)["mu_samples"].values)
+
+    @pytest.mark.parametrize(
+        ("make_kwargs", "match"),
+        [
+            (lambda cov: {"horizon": 3}, "covariates_future is required"),
+            (lambda cov: {"horizon": 2, "covariates_future": cov.iloc[:3]}, "must be len"),
+            (lambda cov: {"covariates_future": cov.iloc[:3, :1]}, "lacks the regressor columns"),
+        ],
+        ids=["missing", "horizon_mismatch", "missing_columns"],
+    )
+    def test_predict_checks_the_future_covariates(self, dlt_regression, make_kwargs, match):
+        y, cov, scheme = dlt_regression
+        model = DLT(0.5, 0.5, 0.8, regression_scheme=scheme, inference=MAP(steps=20)).fit(y, cov)
+        with pytest.raises(ValueError, match=match):
+            model.predict(**make_kwargs(cov))
+
+    def test_predict_rejects_future_covariates_without_a_scheme(self, dlt_y, dlt_regression):
+        _, cov, _ = dlt_regression
+        model = DLT(0.5, 0.5, 0.8, inference=MAP(steps=20)).fit(dlt_y)
+        with pytest.raises(ValueError, match="covariates_future was given"):
+            model.predict(covariates_future=cov.iloc[:3])
 
     @pytest.mark.parametrize("noise_embed", [False, True], ids=["mu", "noise"])
     def test_predict_layout_matches_ssp(self, dlt_y, linear_fit, panel, noise_embed):
         _, Z = panel
         dlt = DLT(0.5, 0.5, 0.8, inference=MAP(steps=50)).fit(dlt_y)
-        dlt_forecast = dlt.predict(end_step=len(dlt_y) + HORIZON, noise_embed=noise_embed)
+        dlt_forecast = dlt.predict(horizon=HORIZON, noise_embed=noise_embed)
         ssp_forecast = linear_fit.predict(Z[N_STEPS:], noise_embed=noise_embed)
         assert list(dlt_forecast.data_vars) == list(ssp_forecast.data_vars)
         for name in ssp_forecast.data_vars:
@@ -283,16 +343,15 @@ class TestDLT:
         by_name = DLT(0.5, 0.5, 0.8, regression_scheme=scheme, **noise_dist_kwargs)
         by_name.fit(y, cov, mcmc_args=MCMC_ARGS, seed=2)
         xr.testing.assert_identical(by_obs.idata_, by_name.idata_)
-        future = pd.concat([cov, cov.iloc[:5]], ignore_index=True)
         xr.testing.assert_identical(
-            by_obs.predict(covariates_df=future, noise_embed=True, seed=4),
-            by_name.predict(covariates_df=future, noise_embed=True, seed=4),
+            by_obs.predict(covariates_future=cov.iloc[:5], noise_embed=True, seed=4),
+            by_name.predict(covariates_future=cov.iloc[:5], noise_embed=True, seed=4),
         )
 
     def test_obs_sets_the_priors(self, dlt_y):
         model = DLT(0.5, 0.5, 0.8, obs=StudentT(min_nu=20.0, max_nu=21.0), inference=MAP(steps=50)).fit(dlt_y)
         assert 20.0 <= float(model.idata_["nu"].squeeze()) <= 21.0
-        forecast = model.predict(end_step=len(dlt_y) + 3, noise_embed=True)
+        forecast = model.predict(horizon=3, noise_embed=True)
         assert np.isfinite(forecast["forecast_samples"]).all()
 
     @pytest.mark.parametrize("obs", [NegBin2(), Poisson()], ids=["negbin2", "poisson"])
@@ -663,7 +722,7 @@ def _ensemble_cases(panel, dlt_y):
     """Per model class: the unfitted model, its ``fit`` arguments and its ``predict`` arguments."""
     y, Z = panel
     return {
-        "dlt": (DLT(0.5, 0.5, 0.8, inference=ENSEMBLE_SVI), (dlt_y,), {"end_step": len(dlt_y) + HORIZON}),
+        "dlt": (DLT(0.5, 0.5, 0.8, inference=ENSEMBLE_SVI), (dlt_y,), {"horizon": HORIZON}),
         "ssp": (
             SSP(_prior(), filter="linear", inference=ENSEMBLE_SVI),
             (y[:N_STEPS], Z[:N_STEPS]),
@@ -717,7 +776,7 @@ class TestSeedEnsemble:
 
     def test_predict_before_fit_raises(self):
         with pytest.raises(NotFittedError, match="fit"):
-            SeedEnsemble(DLT(0.5, 0.5, 0.8)).predict(end_step=30)
+            SeedEnsemble(DLT(0.5, 0.5, 0.8)).predict(horizon=10)
 
     def test_seed_in_fit_raises(self, dlt_y):
         with pytest.raises(TypeError, match="seed"):

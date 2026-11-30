@@ -201,9 +201,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (since 0.0.7.dev2):** `DLT.predict(horizon=h, covariates_future=<h rows>)` takes the forecast steps only,
+  as `SSP.predict` and `HierarchicalCount.predict` do (#209). Its `end_step` (the total number of steps) and
+  `covariates_df` (the covariates of every step, the training ones included) are gone: the training covariates are
+  kept from `fit` and put in front of `covariates_future`, whose regressor columns are picked by name. `horizon`
+  defaults to `len(covariates_future)` and is required without covariates; `horizon=0` with `in_sample=True` gives
+  the in-sample fit alone. `conditional_response` covers the forecast steps only, `(horizon,)`. With the same seed
+  the forecast is `predict(end_step=T + h)`'s draw for draw. The functions (`make_inference`, ...) keep their
+  arguments.
 - **Breaking (since 0.0.7.dev2):** every forecast's `time` coordinate counts steps from the training start, whichever
   model made it (#208). After `T` training steps, an `h`-step forecast of `SSP`, `DLT` or `HierarchicalCount` has
-  `time` `T .. T+h-1` instead of `0 .. h-1`, and `DLT.predict(..., in_sample=True)` has `0 .. end_step-1`. A new
+  `time` `T .. T+h-1` instead of `0 .. h-1`, and `DLT.predict(..., in_sample=True)` has `0 .. T+h-1`. A new
   boolean `in_sample` coordinate along `time` is `True` on the training steps, so an in-sample fit lines up with a
   forecast, and two models' forecasts with each other, by their labels. `aggregate_draws`, `draw_quantiles`,
   `reorder_draws` and `SeedEnsemble` keep both coordinates. `Forecaster.n_train_` is the number of training steps of

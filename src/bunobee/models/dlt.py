@@ -1,4 +1,5 @@
 import logging
+import operator
 import jax
 
 jax.config.update("jax_enable_x64", True)
@@ -908,7 +909,8 @@ class DLT(Forecaster):
     theta : float
         Damping factor.
     regression_scheme : RegressionScheme | None
-        Regressor signs and coefficient priors. When given, :meth:`fit` and :meth:`predict` need ``covariates_df``.
+        Regressor signs and coefficient priors. When given, :meth:`fit` needs ``covariates_df`` and
+        :meth:`predict` ``covariates_future``.
     pos_coef_sum_scale : float | None
         Scale (``> 0``) of a ``HalfNormal`` constraint on the sum of the positive (``"+"``) coefficients; see
         :func:`run_dlt_model`.
@@ -930,7 +932,7 @@ class DLT(Forecaster):
     --------
     >>> model = DLT(lev_sm=0.5, slp_sm=0.5, theta=0.8)
     >>> model.fit(y, mcmc_args={"num_warmup": 200, "num_samples": 200})  # doctest: +SKIP
-    >>> forecast = model.predict(end_step=len(y) + 10)  # doctest: +SKIP
+    >>> forecast = model.predict(horizon=10)  # doctest: +SKIP
     >>> forecast["forecast_samples"].dims  # doctest: +SKIP
     ('sample', 'time', 'series')
 
@@ -971,6 +973,7 @@ class DLT(Forecaster):
         self.regression_scheme = regression_scheme
         self.pos_coef_sum_scale = pos_coef_sum_scale
         self.obs = obs
+        self._covariates_train: Optional[pd.DataFrame] = None
 
     inference_methods = (NUTSInference, SVI, MAP)
 
@@ -1021,13 +1024,16 @@ class DLT(Forecaster):
         _check_covariates(self.regression_scheme, covariates_df)
         reg_input, var_name = _dlt_reg_input(self.regression_scheme, covariates_df)
         _check_pos_coef_sum_scale(self.pos_coef_sum_scale, reg_input)
-        return self._fit(
+        self._fit(
             {"y": y, "reg_input": reg_input},
             n_train=len(y),
             mcmc_args=mcmc_args,
             seed=seed,
             context={"covariates_df": covariates_df, "var_name": var_name},
         )
+        # predict continues the training covariates with the future ones
+        self._covariates_train = covariates_df.loc[:, var_name] if covariates_df is not None else None
+        return self
 
     def _to_idata(self, samples, inputs, context) -> xr.Dataset:
         return _dlt_idata(
@@ -1036,8 +1042,8 @@ class DLT(Forecaster):
 
     def predict(
         self,
-        end_step: Optional[int] = None,
-        covariates_df: Optional[pd.DataFrame] = None,
+        horizon: Optional[int] = None,
+        covariates_future: Optional[pd.DataFrame] = None,
         *,
         noise_embed: bool = False,
         transform_callback: Optional[Callable] = None,
@@ -1045,25 +1051,30 @@ class DLT(Forecaster):
         in_sample: bool = False,
         seed: int = 0,
     ) -> xr.Dataset:
-        """Forecast with :func:`make_inference` from the fitted posterior, in the layout of ``SSP.predict``.
+        """Forecast the steps after the training end with :func:`make_inference`, in the layout of ``SSP.predict``.
+
+        The inputs cover the forecast steps only, as in ``SSP.predict`` and ``HierarchicalCount.predict``: the
+        training covariates are kept from :meth:`fit` and put in front of ``covariates_future``.
 
         Parameters
         ----------
-        end_step : int | None
-            Total number of steps, the training steps included. With covariates it comes from
-            ``len(covariates_df)`` and must be left out.
-        covariates_df : pd.DataFrame | None
-            Covariates over all ``end_step`` steps, the training steps included. Required when the model has a
-            ``regression_scheme`` and rejected when it has none.
+        horizon : int | None
+            Number of forecast steps after the training end. By default ``len(covariates_future)``; required without
+            covariates. It may be 0 only with ``in_sample=True``, for the in-sample fit alone.
+        covariates_future : pd.DataFrame | None
+            Covariates of the forecast steps, shape ``(horizon, n_var)``, with a column per regressor of
+            ``regression_scheme``. Required when the model has a ``regression_scheme`` and rejected when it has none.
         noise_embed : bool
             Add the observation noise to ``forecast_samples`` and return it as ``eps_samples``, by default ``False``.
         transform_callback : Callable | None
             Applied to ``forecast_samples`` only, e.g. to reverse a log transform.
         conditional_response : np.ndarray | None
-            Actuals past the train end that update the latent states; see :func:`make_inference`.
+            Actuals of the forecast steps that update the latent states, shape ``(horizon,)``: NaN makes a real
+            forecast for its step and a finite value is used as the observation of its step; see
+            :func:`make_inference`.
         in_sample : bool
-            Return every step from the first training step, so the in-sample fit comes with the forecast. By default
-            ``False``: only the steps after the train end.
+            Put the in-sample fit of the training steps in front of the forecast. By default ``False``: only the
+            ``horizon`` forecast steps.
         seed : int
             Seed of the ``jax.random.PRNGKey``, by default 0.
 
@@ -1072,32 +1083,46 @@ class DLT(Forecaster):
         xr.Dataset
             ``forecast_samples`` and ``mu_samples`` (plus ``eps_samples`` with ``noise_embed``), dims
             ``(sample, time, series)`` with a ``series`` dim of size 1, as ``SSP.predict`` returns. ``time`` counts
-            steps from the training start: ``T .. end_step-1`` after ``T`` training steps, or ``0 .. end_step-1``
+            steps from the training start: ``T .. T+horizon-1`` after ``T`` training steps, or ``0 .. T+horizon-1``
             with ``in_sample=True``, and the boolean ``in_sample`` coord along it marks the training steps. The
-            values are the matching steps of :func:`make_inference` with the same seed: ``mu_samples`` is ``dlt_comp_samples`` plus the summed ``reg_comp_samples`` and is left untransformed.
-            Call :func:`make_inference` for the trend and regression components.
+            values are the matching steps of :func:`make_inference` with the same seed over the ``T + horizon``
+            steps: ``mu_samples`` is ``dlt_comp_samples`` plus the summed ``reg_comp_samples`` and is left
+            untransformed. Call :func:`make_inference` for the trend and regression components.
 
         Raises
         ------
         ValueError
-            If ``covariates_df`` is missing or unexpected for the ``regression_scheme``, or, without ``in_sample``,
-            the total number of steps does not go past the train end.
+            If ``covariates_future`` is missing, unexpected for the ``regression_scheme`` or lacks a regressor
+            column, ``horizon`` is missing, negative, 0 without ``in_sample`` or not ``len(covariates_future)``, or
+            ``conditional_response`` is not ``(horizon,)``.
         """
-        _check_covariates(self.regression_scheme, covariates_df)
-        n_train = self.idata_["dlt_comp"].shape[-1]
-        n_total = len(covariates_df) if covariates_df is not None else end_step
-        if not in_sample and n_total is not None and n_total <= n_train:
-            raise ValueError(
-                f"the forecast needs steps past the train end ({n_train}), got {n_total} steps in total; "
-                "pass in_sample=True for the in-sample fit"
+        _check_covariates(self.regression_scheme, covariates_future, name="covariates_future")
+        n_train = self.n_train_
+        horizon = _forecast_horizon(horizon, covariates_future, in_sample)
+        covariates_df = None
+        if covariates_future is not None:
+            missing = [v for v in self._covariates_train.columns if v not in covariates_future.columns]
+            if missing:
+                raise ValueError(f"covariates_future lacks the regressor columns {missing}")
+            covariates_df = pd.concat(
+                [self._covariates_train, covariates_future.loc[:, self._covariates_train.columns]], ignore_index=True
             )
+        if conditional_response is not None:
+            conditional_response = np.asarray(conditional_response, dtype=float)
+            if conditional_response.shape != (horizon,):
+                raise ValueError(
+                    f"conditional_response must cover the {horizon} forecast steps, shape ({horizon},); "
+                    f"got {conditional_response.shape}"
+                )
+            # make_inference takes every step and ignores the training ones
+            conditional_response = np.concatenate([np.full(n_train, np.nan), conditional_response])
         inference = make_inference(
             jax.random.PRNGKey(seed),
             self.idata_,
             self.lev_sm,
             self.slp_sm,
             self.theta,
-            end_step=end_step,
+            end_step=None if covariates_df is not None else n_train + horizon,
             covariates_df=covariates_df,
             transform_callback=transform_callback,
             noise_embed=noise_embed,
@@ -1106,6 +1131,27 @@ class DLT(Forecaster):
         )
         panel = _as_panel(inference, start=0 if in_sample else n_train, noise_embed=noise_embed)
         return self._with_time(panel, in_sample=in_sample)
+
+
+def _forecast_horizon(horizon: Optional[int], covariates_future: Optional[pd.DataFrame], in_sample: bool) -> int:
+    """The number of forecast steps of :meth:`DLT.predict`, from ``horizon`` or ``len(covariates_future)``."""
+    if covariates_future is not None:
+        if horizon is not None and horizon != len(covariates_future):
+            raise ValueError(
+                f"horizon ({horizon}) must be len(covariates_future) ({len(covariates_future)}); leave it out"
+            )
+        horizon = len(covariates_future)
+    elif horizon is None:
+        raise ValueError("horizon is required without covariates_future")
+    horizon = operator.index(horizon)
+    if horizon < 0:
+        raise ValueError(f"horizon must be non-negative, got {horizon}")
+    if horizon == 0 and not in_sample:
+        raise ValueError(
+            "the forecast needs at least one step past the train end, got horizon 0; "
+            "pass in_sample=True for the in-sample fit"
+        )
+    return horizon
 
 
 def _as_panel(inference: xr.Dataset, start: int, noise_embed: bool) -> xr.Dataset:
@@ -1141,9 +1187,11 @@ def _check_obs(obs: Any) -> None:
         raise TypeError(f"DLT draws its state noise with obs.noise(key, params, shape), which {obs!r} lacks")
 
 
-def _check_covariates(regression_scheme: Optional[RegressionScheme], covariates_df: Optional[pd.DataFrame]) -> None:
-    """Raise unless ``covariates_df`` is given exactly when there is a ``regression_scheme``."""
-    if regression_scheme is not None and covariates_df is None:
-        raise ValueError("the model has a regression_scheme, so covariates_df is required")
-    if regression_scheme is None and covariates_df is not None:
-        raise ValueError("covariates_df was given but the model has no regression_scheme to use it")
+def _check_covariates(
+    regression_scheme: Optional[RegressionScheme], covariates: Optional[pd.DataFrame], name: str = "covariates_df"
+) -> None:
+    """Raise unless the covariates (the argument ``name``) are given exactly when there is a ``regression_scheme``."""
+    if regression_scheme is not None and covariates is None:
+        raise ValueError(f"the model has a regression_scheme, so {name} is required")
+    if regression_scheme is None and covariates is not None:
+        raise ValueError(f"{name} was given but the model has no regression_scheme to use it")
