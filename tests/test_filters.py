@@ -303,7 +303,7 @@ class TestPrepare:
         prior = _prior()
         xr.testing.assert_identical(
             EKF(exponent=0.7, match="median").prepare(prior),
-            SSP(prior, filter="ekf", exponent=0.7, match="median").filter_prior,
+            SSP(prior, filter=EKF(exponent=0.7, match="median")).filter_prior,
         )
 
     def test_linear_prepare_returns_the_prior_as_is(self):
@@ -374,7 +374,7 @@ class TestForecastAttrs:
             Linear().forecast(_idata(link="exp", positive=True), _z_future())
 
     def test_linear_ignores_the_exponent_attr(self):
-        """Today's SSP records ``exponent`` under ``filter="linear"`` too; it does not bind the linear forecast."""
+        """A posterior fitted before #214 records ``exponent`` under the linear filter too; it does not bind it."""
         idata = _idata(link="identity", exponent=0.5, positive=True)
         got = Linear().forecast(idata, _z_future())
         xr.testing.assert_identical(got, forecast_ssp(idata, _z_future(), link="identity"))
