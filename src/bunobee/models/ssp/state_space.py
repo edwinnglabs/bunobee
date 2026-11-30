@@ -20,6 +20,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
+
 @dataclass(frozen=True)
 class StateSpace:
     """The arrays one SSP filter run needs, with their shapes checked.
