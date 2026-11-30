@@ -190,7 +190,8 @@ class TestDLT:
             jax.random.PRNGKey(7), model.idata_, 0.5, 0.5, 0.8, end_step=n_train + 5, noise_embed=True
         )
         assert forecast["forecast_samples"].shape == (MCMC_ARGS["num_samples"], 5, 1)
-        np.testing.assert_array_equal(forecast.time, np.arange(5))
+        np.testing.assert_array_equal(forecast.time, n_train + np.arange(5))
+        assert not forecast["in_sample"].values.any()
         np.testing.assert_array_equal(forecast.series, [0])
         for name, source in [
             ("forecast_samples", "forecast_samples"),
@@ -222,8 +223,11 @@ class TestDLT:
         expected = make_inference(jax.random.PRNGKey(1), model.idata_, 0.5, 0.5, 0.8, end_step=len(dlt_y) + 3)
         assert forecast["forecast_samples"].dims == ("sample", "time", "series")
         np.testing.assert_array_equal(forecast["forecast_samples"].values[..., 0], expected["forecast_samples"].values)
+        np.testing.assert_array_equal(forecast.time, np.arange(len(dlt_y) + 3))
+        np.testing.assert_array_equal(forecast["in_sample"], np.arange(len(dlt_y) + 3) < len(dlt_y))
         in_sample_only = model.predict(end_step=len(dlt_y), in_sample=True)
         assert in_sample_only.sizes["time"] == len(dlt_y)
+        assert in_sample_only["in_sample"].values.all()
 
     @pytest.mark.parametrize("extra", [0, -3], ids=["train_end", "before_train_end"])
     def test_predict_needs_a_horizon(self, dlt_y, extra):
@@ -436,7 +440,7 @@ class TestSSPPredict:
         _, Z = panel
         forecast = model.predict(Z[N_STEPS:], noise_embed=True, seed=5)
         expected = forecast_ssp(model.idata_, Z[N_STEPS:], noise_embed=True, seed=5)
-        xr.testing.assert_identical(forecast, expected)
+        xr.testing.assert_identical(forecast, model._with_time(expected))
         assert forecast["forecast_samples"].shape == (MCMC_ARGS["num_samples"], HORIZON, N_SERIES)
 
     def test_predict_before_fit_raises(self, panel):
@@ -531,6 +535,32 @@ class TestSSPValidation:
             SSP(_prior()).fit(y[:N_STEPS], Z_bad)
 
 
+class TestForecastTime:
+    """Every model's forecast counts ``time`` from the training start and marks the training steps."""
+
+    @pytest.mark.parametrize("name", ["dlt", "ssp"])
+    def test_forecast_follows_the_training_steps(self, panel, dlt_y, name):
+        model, fit_args, predict_kwargs = _ensemble_cases(panel, dlt_y)[name]
+        model.fit(*fit_args)
+        n_train = len(fit_args[0])
+        assert model.n_train_ == n_train
+        forecast = model.predict(**predict_kwargs)
+        np.testing.assert_array_equal(forecast["time"].values, n_train + np.arange(HORIZON))
+        assert forecast["in_sample"].dims == ("time",)
+        assert forecast["in_sample"].dtype == bool
+        assert not forecast["in_sample"].values.any()
+
+    def test_n_train_before_fit_raises(self):
+        with pytest.raises(NotFittedError, match="fit"):
+            SSP(_prior()).n_train_
+
+    def test_ensemble_keeps_the_time_coords(self, panel, dlt_y):
+        model, fit_args, predict_kwargs = _ensemble_cases(panel, dlt_y)["dlt"]
+        pooled = SeedEnsemble(model, seeds=2).fit(*fit_args).predict(**predict_kwargs)
+        np.testing.assert_array_equal(pooled["time"].values, len(dlt_y) + np.arange(HORIZON))
+        assert not pooled["in_sample"].values.any()
+
+
 # ---------------------------------------------------------------------------
 # SSP with a user filter
 # ---------------------------------------------------------------------------
@@ -585,7 +615,8 @@ class TestSSPUserFilter:
         monkeypatch.setattr("bunobee.models.ssp.model.forecast_ssp", _not_called)
         forecast = model.predict(Z[N_STEPS:], method="filter", noise_embed=True, seed=3)
         assert calls == [{"method": "filter", "noise_embed": True, "transform_callback": None, "seed": 3}]
-        xr.testing.assert_identical(forecast, _damped_forecast(model.idata_, Z[N_STEPS:], **calls[0]))
+        xr.testing.assert_identical(forecast, model._with_time(_damped_forecast(model.idata_, Z[N_STEPS:], **calls[0])))
+        np.testing.assert_array_equal(forecast.time, N_STEPS + np.arange(HORIZON))
         # The damped mean decays toward zero; the random walk forecast_ssp would run holds the last state.
         random_walk = forecast_ssp(model.idata_, Z[N_STEPS:])
         assert not np.allclose(forecast["mu_samples"].values, random_walk["mu_samples"].values)

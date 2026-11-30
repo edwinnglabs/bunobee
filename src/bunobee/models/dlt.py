@@ -1023,6 +1023,7 @@ class DLT(Forecaster):
         _check_pos_coef_sum_scale(self.pos_coef_sum_scale, reg_input)
         return self._fit(
             {"y": y, "reg_input": reg_input},
+            n_train=len(y),
             mcmc_args=mcmc_args,
             seed=seed,
             context={"covariates_df": covariates_df, "var_name": var_name},
@@ -1070,10 +1071,10 @@ class DLT(Forecaster):
         -------
         xr.Dataset
             ``forecast_samples`` and ``mu_samples`` (plus ``eps_samples`` with ``noise_embed``), dims
-            ``(sample, time, series)`` with integer-range coords and a ``series`` dim of size 1, as ``SSP.predict``
-            returns. ``time`` 0 is the first step after the train end, or the first training step with
-            ``in_sample=True``. The values are the matching steps of :func:`make_inference` with the same seed:
-            ``mu_samples`` is ``dlt_comp_samples`` plus the summed ``reg_comp_samples`` and is left untransformed.
+            ``(sample, time, series)`` with a ``series`` dim of size 1, as ``SSP.predict`` returns. ``time`` counts
+            steps from the training start: ``T .. end_step-1`` after ``T`` training steps, or ``0 .. end_step-1``
+            with ``in_sample=True``, and the boolean ``in_sample`` coord along it marks the training steps. The
+            values are the matching steps of :func:`make_inference` with the same seed: ``mu_samples`` is ``dlt_comp_samples`` plus the summed ``reg_comp_samples`` and is left untransformed.
             Call :func:`make_inference` for the trend and regression components.
 
         Raises
@@ -1103,7 +1104,8 @@ class DLT(Forecaster):
             conditional_response=conditional_response,
             obs=self.obs,
         )
-        return _as_panel(inference, start=0 if in_sample else n_train, noise_embed=noise_embed)
+        panel = _as_panel(inference, start=0 if in_sample else n_train, noise_embed=noise_embed)
+        return self._with_time(panel, in_sample=in_sample)
 
 
 def _as_panel(inference: xr.Dataset, start: int, noise_embed: bool) -> xr.Dataset:
@@ -1121,7 +1123,7 @@ def _as_panel(inference: xr.Dataset, start: int, noise_embed: bool) -> xr.Datase
     data_vars = {name: (dims, values[:, start:, None]) for name, values in samples.items()}
     coords = {
         "sample": np.arange(inference.sizes["sample"]),
-        "time": np.arange(inference.sizes["time"] - start),
+        "time": np.arange(start, inference.sizes["time"]),
         "series": np.arange(1),
     }
     return xr.Dataset(data_vars=data_vars, coords=coords)

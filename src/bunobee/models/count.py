@@ -980,7 +980,7 @@ class HierarchicalCount(Forecaster):
         latent = [name for name, site in trace.items() if site["type"] == "sample" and not site["is_observed"]]
 
         self._n_fit_series = n_series
-        self._fit(inputs, mcmc_args=mcmc_args, seed=seed, context={"dims": dims, "labels": labels})
+        self._fit(inputs, n_train=n_obs, mcmc_args=mcmc_args, seed=seed, context={"dims": dims, "labels": labels})
         self._fitted = {
             "covariates": covariates,
             "offset": offset,
@@ -1045,8 +1045,9 @@ class HierarchicalCount(Forecaster):
         Returns
         -------
         xr.Dataset
-            ``forecast_samples``, the counts as float32, dims ``(sample, time, series)``; ``time`` counts the
-            forecast days from 0. It goes through :func:`~bunobee.hierarchy.aggregate_draws` and
+            ``forecast_samples``, the counts as float32, dims ``(sample, time, series)``. ``time`` counts days from the
+            training start, ``n_obs .. n_obs+future-1``, and the boolean ``in_sample`` coord along it is all
+            ``False``. It goes through :func:`~bunobee.hierarchy.aggregate_draws` and
             :func:`~bunobee.hierarchy.draw_quantiles` as it is.
         """
         idata = self.idata_
@@ -1100,10 +1101,11 @@ class HierarchicalCount(Forecaster):
             params = {param: _with_time_axis(np.asarray(pass_[site])) for param, site in param_sites.items()}
             draws[start : start + picked.size] = self.obs.sample(rng, mean, params, gate=gate_future[None])
 
-        coords = {SAMPLE_DIM: np.arange(num_draws), "time": np.arange(future)}
+        coords = {SAMPLE_DIM: np.arange(num_draws)}
         if fitted["labels"] is not None:
             coords[SERIES_DIM] = fitted["labels"]
-        return xr.Dataset({DRAWS_VAR: ((SAMPLE_DIM, "time", SERIES_DIM), draws)}, coords=coords)
+        forecast = xr.Dataset({DRAWS_VAR: ((SAMPLE_DIM, "time", SERIES_DIM), draws)}, coords=coords)
+        return self._with_time(forecast)
 
 
 def _with_time_axis(value: np.ndarray) -> np.ndarray:

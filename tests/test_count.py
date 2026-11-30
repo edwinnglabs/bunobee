@@ -117,6 +117,10 @@ class TestPooledPanel:
         draws = forecast["forecast_samples"]
         assert draws.dims == ("sample", "time", "series")
         assert draws.shape == (300, FUTURE, N_SERIES)
+        # time counts days from the training start, so the forecast follows the N_OBS training days.
+        assert fitted.n_train_ == N_OBS
+        np.testing.assert_array_equal(forecast["time"].values, N_OBS + np.arange(FUTURE))
+        assert forecast["in_sample"].dtype == bool and not forecast["in_sample"].values.any()
         values = draws.values
         assert (values >= 0).all() and np.all(values == np.round(values))
         # The forecast mean follows the simulated one, day by day across the series.
@@ -133,6 +137,11 @@ class TestPooledPanel:
         quantiles = draw_quantiles(by_store, [0.1, 0.5, 0.9])
         assert quantiles.dims == ("quantile", "time", "group")
         assert (quantiles.diff("quantile") >= 0).all()
+        # Both keep the forecast's time labels and its in_sample marks.
+        for out in (by_store, quantiles, draw_quantiles(forecast, 0.5)):
+            np.testing.assert_array_equal(out["time"].values, forecast["time"].values)
+            assert out["in_sample"].dims == ("time",)
+            np.testing.assert_array_equal(out["in_sample"].values, forecast["in_sample"].values)
         assert set(aggregate_draws(forecast, hierarchy)) == {"group", "store"}
 
     def test_draws_go_through_level_scores(self, fitted, panel):
