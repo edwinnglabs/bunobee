@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `Filter` protocol in `bunobee.models.ssp.filters`, exported from `bunobee.models.ssp`, with two filters
+  `EKF(exponent=0.5, match="mean")` and `Linear()` (#213). A filter owns what depends on it: its forecast `link` (`"exp"` /
+  `"identity"`), `check(ss)` of a `StateSpace`, `prepare(prior)` (the a-space transform `transform_to_ekf_st` for
+  `EKF`, the prior as is for `Linear`), `filter(ss, y, mask)` returning `(lp, at, Pt)`, `smooth(ss, y, mask)`,
+  `natural(a, positivity)` (the clipped `exp(k * a)` map for `EKF`, the identity for `Linear`) and
+  `forecast(idata, Z_future, ...)`, which is `forecast_ssp` with the filter's link and raises on a posterior whose
+  `link` / `exponent` attrs name another filter. The filters wrap the multi-series kernels and their RTS smoothers;
+  `SSP` does not use them yet.
 - `kalman_rts_smoother_1d_ekf_st` in `bunobee.models.ssp.kalman_1d_st_ekf` — an extended RTS smoother for the
   multi-series EKF (#212), taking `kalman_filter_1d_ekf_st`'s arguments (fusion, `mask` and `positivity` included)
   and returning the smoothed a-space state means and full covariances over the fitted steps. With no positivity

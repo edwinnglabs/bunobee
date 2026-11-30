@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bunobee.models.ssp.filters import EKF, Filter, Linear
 from bunobee.models.ssp.forecast import build_forecast_design, forecast_ssp
 from bunobee.models.ssp.model import FILTERS, SSP, FilterSpec, SspFilter, SspForecast
 from bunobee.models.ssp.plotting import plot_prior_cross_sections, plot_prior_density, plot_prior_heatmap, plot_states
@@ -15,8 +16,11 @@ from bunobee.models.ssp.state_space import StateSpace
 from bunobee.models.ssp.transforms import transform_to_ekf, transform_to_ekf_st, validate_prior
 
 __all__ = [
+    "EKF",
     "FILTERS",
+    "Filter",
     "FilterSpec",
+    "Linear",
     "SSP",
     "SspFilter",
     "SspForecast",

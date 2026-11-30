@@ -42,7 +42,7 @@ from bunobee.models.ssp.kalman_1d_st import kalman_filter_1d_st
 from bunobee.models.ssp.kalman_1d_st_ekf import kalman_filter_1d_ekf_st
 from bunobee.models.ssp.posterior import posterior_to_xarray
 from bunobee.models.ssp.prior import SspPrior
-from bunobee.models.ssp.transforms import _unwrap, transform_to_ekf_st, validate_prior
+from bunobee.models.ssp.transforms import _unwrap, _with_full_P0, transform_to_ekf_st, validate_prior
 
 
 class SspFilter(Protocol):
@@ -536,15 +536,6 @@ def _resolve_filter(filter: str | FilterSpec) -> FilterSpec:
     elif not callable(spec.forecast):
         raise ValueError(f"FilterSpec.forecast must be callable, got {type(spec.forecast).__name__}")
     return spec
-
-
-def _with_full_P0(prior: xr.Dataset) -> xr.Dataset:
-    """Return ``prior`` with a full ``(state, state_dual)`` ``P0``; a diagonal ``(state,)`` one is expanded."""
-    P0 = np.asarray(prior["P0"].values, dtype=float)
-    if P0.ndim == 2:
-        return prior
-    state = prior.coords["state"].values if "state" in prior.coords else np.arange(P0.shape[0])
-    return prior.assign(P0=(("state", "state_dual"), np.diag(P0))).assign_coords(state_dual=state)
 
 
 def _check_sigma_q_block(prior: xr.Dataset, family: str) -> str | None:
