@@ -85,7 +85,8 @@ DEFAULT_STEPS = 3_000
 OBS_SITE = "y"
 OBS_NAME = "obs"
 
-#: The deterministic site of the forecast-only pass: the mean over the forecast days, before the gate.
+#: The deterministic site of the forecast pass: the mean over the forecast days (and, in sample, the training days
+#: before them), before the gate.
 MEAN_FUTURE_SITE = "mean_future"
 
 
@@ -883,16 +884,18 @@ class HierarchicalCount(Forecaster):
         terms: Sequence[Any],
         bounds: tuple[float, float],
         forecast: bool = False,
+        in_sample: bool = False,
     ) -> None:
         """The NumPyro model.
 
         While fitting (``forecast=False``) the counts ``y``, ``(n_obs, n_series)``, are observed at the site ``"y"``
-        under the plates ``"time"`` and ``"series"``. With ``forecast=True`` the terms cover the forecast days only
-        and the mean over them, before the gate, is the deterministic site ``"mean_future"``, ``(future,
-        n_series)``; nothing is observed. ``terms`` are the level and the components, as :meth:`fit` prepared them.
+        under the plates ``"time"`` and ``"series"``. With ``forecast=True`` the terms cover the forecast days only,
+        or with ``in_sample=True`` the training days and then the forecast days, and the mean over them, before the
+        gate, is the deterministic site ``"mean_future"``, ``(rows, n_series)``; nothing is observed. ``terms`` are
+        the level and the components, as :meth:`fit` prepared them.
         """
         series = numpyro.plate(SERIES_DIM, offset.shape[0])
-        rows = slice(horizon.n_obs, None) if forecast else slice(None)
+        rows = slice(horizon.n_obs, None) if forecast and not in_sample else slice(None)
         ctx = Context(horizon, rows, covariates, series, offset, self.hierarchy)
         # Every row gets the time axis, also when no term varies over time.
         eta = jnp.zeros((ctx.n_rows, 1))
@@ -990,6 +993,8 @@ class HierarchicalCount(Forecaster):
             "n_series": n_series,
             "labels": labels,
             "latent": latent,
+            # The gate of the in-sample draws of predict(in_sample=True).
+            "gate": gate.astype(np.float32),
         }
         return self
 
@@ -1017,43 +1022,55 @@ class HierarchicalCount(Forecaster):
         horizon: int | None = None,
         num_draws: int | None = None,
         chunk: int = 50,
+        in_sample: bool = False,
         seed: int = 0,
     ) -> xr.Dataset:
         """Draw count forecasts of every series from the fitted posterior.
 
-        The posterior draws are taken ``chunk`` at a time. For each chunk a forecast-only pass of the model gives
-        the mean and the observation parameters over the forecast days (drawing the walk's and the shocks' future
-        sites afresh), and the family's :meth:`~bunobee.models.obs.ObsFamily.sample` draws the counts with NumPy.
+        The posterior draws are taken ``chunk`` at a time. For each chunk a forecast pass of the model gives the mean
+        and the observation parameters over the forecast days (drawing the walk's and the shocks' future sites
+        afresh), and the family's :meth:`~bunobee.models.obs.ObsFamily.sample` draws the counts with NumPy.
+
+        With ``in_sample=True`` the pass also covers the training days, from the fitted terms (the walk's and the
+        shocks' training sites included), and their counts are drawn under the training gate: posterior predictive
+        draws of the fitted model, in front of the forecast. The forecast days are the same draws as with
+        ``in_sample=False`` and the same seed, since the training days' counts come from a generator of their own.
 
         Parameters
         ----------
         covariates_future : Mapping[str, np.ndarray] | None
             The covariates of the forecast days, by the keys of :meth:`fit`, each ``(future,)`` or ``(future,
-            n_series)``. ``None`` when the components read none.
+            n_series)``; the training ones are kept from :meth:`fit`. ``None`` when the components read none.
         gate_future : np.ndarray | None
-            The gate of the forecast days, ``(future, n_series)``; ``None`` lists every day.
+            The gate of the forecast days, ``(future, n_series)``; ``None`` lists every day. The training days keep
+            the gate of :meth:`fit`.
         horizon : int | None
-            Number of forecast days; by default the length of the future covariates or gate.
+            Number of forecast days; by default the length of the future covariates or gate. It may be 0 only with
+            ``in_sample=True``, for the in-sample draws alone.
         num_draws : int | None
             Number of forecast draws, by default one per posterior draw. More draws than the posterior has reuse its
             draws in turn.
         chunk : int
-            Posterior draws per forecast-only pass, by default 50.
+            Posterior draws per forecast pass, by default 50. A pass holds the mean of every day it covers, ``(chunk,
+            rows, n_series)``, so an in-sample pass of a long panel may want a smaller one.
+        in_sample : bool
+            Put the in-sample draws of the ``n_obs`` training days in front of the forecast. By default ``False``:
+            only the forecast days.
         seed : int
-            Seed of the pass's ``jax.random.PRNGKey`` and of the NumPy generator of the counts, by default 0.
+            Seed of the pass's ``jax.random.PRNGKey`` and of the NumPy generators of the counts, by default 0.
 
         Returns
         -------
         xr.Dataset
             ``forecast_samples``, the counts as float32, dims ``(sample, time, series)``. ``time`` counts days from the
-            training start, ``n_obs .. n_obs+future-1``, and the boolean ``in_sample`` coord along it is all
-            ``False``. It goes through :func:`~bunobee.hierarchy.aggregate_draws` and
-            :func:`~bunobee.hierarchy.draw_quantiles` as it is.
+            training start: ``n_obs .. n_obs+future-1``, or ``0 .. n_obs+future-1`` with ``in_sample=True``, and the
+            boolean ``in_sample`` coord along it marks the training days. It goes through
+            :func:`~bunobee.hierarchy.aggregate_draws` and :func:`~bunobee.hierarchy.draw_quantiles` as it is.
         """
         idata = self.idata_
         fitted = self._fitted
         n_obs, n_series = fitted["n_obs"], fitted["n_series"]
-        future = _forecast_length(covariates_future, gate_future, horizon)
+        future = _forecast_length(covariates_future, gate_future, horizon, in_sample)
         if not (isinstance(chunk, int) and chunk >= 1):
             raise ValueError(f"chunk must be a positive int, got {chunk!r}")
         keys = tuple(fitted["covariates"])
@@ -1084,11 +1101,15 @@ class HierarchicalCount(Forecaster):
             "terms": fitted["terms"],
             "bounds": fitted["bounds"],
             "forecast": True,
+            "in_sample": bool(in_sample),
         }
         param_sites = {param: f"{OBS_NAME}/{param}" for param in self.obs.param_names}
         key = jax.random.PRNGKey(seed)
         rng = np.random.default_rng(seed)
-        draws = np.empty((num_draws, future, n_series), dtype=np.float32)
+        # The training days draw from a generator of their own, so the forecast days keep the draws of in_sample=False.
+        rng_in_sample = np.random.default_rng([seed, 1])
+        n_past = n_obs if in_sample else 0
+        draws = np.empty((num_draws, n_past + future, n_series), dtype=np.float32)
         for start in range(0, num_draws, chunk):
             picked = order[start : start + chunk]
             predictive = Predictive(
@@ -1099,13 +1120,19 @@ class HierarchicalCount(Forecaster):
             pass_ = predictive(jax.random.fold_in(key, start), **inputs)
             mean = np.asarray(pass_[MEAN_FUTURE_SITE], dtype=np.float64)
             params = {param: _with_time_axis(np.asarray(pass_[site])) for param, site in param_sites.items()}
-            draws[start : start + picked.size] = self.obs.sample(rng, mean, params, gate=gate_future[None])
+            rows = slice(start, start + picked.size)
+            if future:
+                draws[rows, n_past:] = self.obs.sample(rng, mean[:, n_past:], params, gate=gate_future[None])
+            if n_past:
+                draws[rows, :n_past] = self.obs.sample(
+                    rng_in_sample, mean[:, :n_past], params, gate=fitted["gate"][None]
+                )
 
         coords = {SAMPLE_DIM: np.arange(num_draws)}
         if fitted["labels"] is not None:
             coords[SERIES_DIM] = fitted["labels"]
         forecast = xr.Dataset({DRAWS_VAR: ((SAMPLE_DIM, "time", SERIES_DIM), draws)}, coords=coords)
-        return self._with_time(forecast)
+        return self._with_time(forecast, in_sample=in_sample)
 
 
 def _with_time_axis(value: np.ndarray) -> np.ndarray:
@@ -1113,8 +1140,13 @@ def _with_time_axis(value: np.ndarray) -> np.ndarray:
     return value.reshape(value.shape[0], 1, *value.shape[1:]) if value.ndim >= 2 else value[:, None, None]
 
 
-def _forecast_length(covariates: Mapping[str, np.ndarray] | None, gate: np.ndarray | None, horizon: int | None) -> int:
-    """The number of forecast days, from ``horizon``, the gate or the covariates, which must agree."""
+def _forecast_length(
+    covariates: Mapping[str, np.ndarray] | None, gate: np.ndarray | None, horizon: int | None, in_sample: bool = False
+) -> int:
+    """The number of forecast days, from ``horizon``, the gate or the covariates, which must agree.
+
+    It must be at least 1, or at least 0 with ``in_sample``.
+    """
     lengths = {np.shape(value)[0] for value in (covariates or {}).values()}
     if gate is not None:
         lengths.add(np.shape(gate)[0])
@@ -1125,8 +1157,9 @@ def _forecast_length(covariates: Mapping[str, np.ndarray] | None, gate: np.ndarr
             raise ValueError("pass horizon=, covariates_future or gate_future: the forecast length is not known")
         raise ValueError(f"horizon, covariates_future and gate_future give different forecast lengths: {lengths}")
     future = lengths.pop()
-    if not (isinstance(future, (int, np.integer)) and future >= 1):
-        raise ValueError(f"the forecast must cover at least one day, got {future!r}")
+    if not (isinstance(future, (int, np.integer)) and future >= (0 if in_sample else 1)):
+        hint = "" if in_sample else "; pass in_sample=True for the in-sample draws alone"
+        raise ValueError(f"the forecast must cover at least one day, got {future!r}{hint}")
     return int(future)
 
 

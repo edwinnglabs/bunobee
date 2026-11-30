@@ -276,7 +276,8 @@ series. It is the general form of Juan Orduz's hierarchical M5 state space model
 recent mean plus terms that are pooled over the levels of a `Hierarchy`: an intercept and a walk over 28-day blocks,
 a weekday pattern, shocks shared by a store, a covariate such as SNAP, and others. A `gate` of `0` marks the days a
 series cannot sell. `predict` returns `(sample, time, series)` count draws that sum up the hierarchy with
-`aggregate_draws`. It needs the `optim` extra.
+`aggregate_draws`, and `in_sample=True` puts draws of the training days, under the gate of `fit`, in front of the
+forecast to check the fit against its training counts. It needs the `optim` extra.
 
 ```python
 import numpy as np
