@@ -250,3 +250,101 @@ def kalman_filter_1d_ekf_st(
         length=y.shape[0],
     )
     return log_p, at, Pt, vt, Ft, Kt
+
+
+def kalman_rts_smoother_1d_ekf_st(
+    a0: jnp.ndarray,
+    P0: jnp.ndarray,
+    Z: jnp.ndarray,
+    sigma_h: jnp.ndarray | float,
+    sigma_q: jnp.ndarray | float,
+    y: jnp.ndarray,
+    exponent: float = 0.5,
+    positivity: jnp.ndarray | None = None,
+    a_obs: jnp.ndarray | None = None,
+    P_obs: jnp.ndarray | None = None,
+    mask: jnp.ndarray | None = None,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Extended Rauch-Tung-Striebel smoother for the model of :func:`kalman_filter_1d_ekf_st`.
+
+    Takes the filter's own arguments, runs it for the filtered moments ``a_{t|t}``, ``P_{t|t}`` (its ``at``,
+    ``Pt``), then walks back over the filter's linearisation. The states are random walks, so the transition
+    Jacobian is the identity and the one-step-ahead prediction is ``a_{t+1|t} = a_{t|t}``,
+    ``P_{t+1|t} = P_{t|t} + diag(σ_q²)``, taken before the next step's latent-state fusion::
+
+        J_t     = P_{t|t} P_{t+1|t}⁻¹
+        a_{t|n} = a_{t|t} + J_t (a_{t+1|n} − a_{t+1|t})
+        P_{t|n} = P_{t|t} + J_t (P_{t+1|n} − P_{t+1|t}) J_tᵀ    (symmetrized)
+
+    from ``a_{n-1|n} = a_{n-1|n-1}``. The nonlinear observation enters only through the filtered moments, which
+    already carry its linearisation around each ``a_pred``, so the backward pass needs no Jacobian of its own.
+
+    The smoothed moments are exact when no state is flagged in ``positivity``: the model is then linear-Gaussian
+    and the smoother equals :func:`kalman_rts_smoother_1d_st` run with ``P0 + diag(σ_q²)``, the filter adding the
+    process noise before step 0. With nonlinear states they are the usual extended-smoother approximation.
+    Latent-state fusion (``a_obs``, ``P_obs``) and the observation ``mask`` act at their own step, as in the
+    filter. The smoother is traceable and differentiable in every array argument.
+
+    Parameters
+    ----------
+    a0, P0, Z, sigma_h, sigma_q, y, exponent, positivity, a_obs, P_obs, mask
+        As in :func:`kalman_filter_1d_ekf_st`.
+
+    Returns
+    -------
+    at_smooth : jnp.ndarray, shape (n_steps, n_states)
+        Smoothed state means ``E[a_t | y_{0:n-1}]`` in a-space.
+    Pt_smooth : jnp.ndarray, shape (n_steps, n_states, n_states)
+        Smoothed state covariances ``Cov[a_t | y_{0:n-1}]``.
+    """
+    logger.debug(
+        "kalman_rts_smoother_1d_ekf_st inputs — a0: %s, P0: %s, Z: %s, y: %s",
+        a0.shape,
+        P0.shape,
+        Z.shape,
+        y.shape,
+    )
+    _, a_filt, P_filt, _, _, _ = kalman_filter_1d_ekf_st(
+        a0=a0,
+        P0=P0,
+        Z=Z,
+        sigma_h=sigma_h,
+        sigma_q=sigma_q,
+        y=y,
+        logp=False,
+        exponent=exponent,
+        positivity=positivity,
+        a_obs=a_obs,
+        P_obs=P_obs,
+        mask=mask,
+    )
+    sigma_q_diag = jnp.diag(jnp.broadcast_to(jnp.square(sigma_q), (a0.shape[0],)))
+
+    def _step(
+        carry: tuple[jnp.ndarray, jnp.ndarray],
+        xs: tuple[jnp.ndarray, jnp.ndarray],
+    ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], tuple[jnp.ndarray, jnp.ndarray]]:
+        """Single backward RTS step from t+1 to t."""
+        a_smooth_next, P_smooth_next = carry
+        # (n_states,), (n_states, n_states)
+        a_f, P_f = xs
+        # Identity transition: a_{t+1|t} = a_{t|t}, P_{t+1|t} = P_{t|t} + diag(σ_q²)
+        P_p = P_f + sigma_q_diag
+        P_p = 0.5 * (P_p + P_p.T)
+        # J = P_f P_p⁻¹ → Jᵀ = P_p⁻¹ P_f (both covariances symmetric)
+        J = jnp.linalg.solve(P_p, P_f).T
+        a_smooth = a_f + J @ (a_smooth_next - a_f)
+        P_smooth = P_f + J @ (P_smooth_next - P_p) @ J.T
+        P_smooth = 0.5 * (P_smooth + P_smooth.T)
+        return (a_smooth, P_smooth), (a_smooth, P_smooth)
+
+    # The last step has no successor, so its smoothed moments are the filtered ones.
+    _, (a_head, P_head) = lax.scan(
+        _step,
+        (a_filt[-1], P_filt[-1]),
+        (a_filt[:-1], P_filt[:-1]),
+        reverse=True,
+    )
+    at_smooth = jnp.concatenate([a_head, a_filt[-1:]], axis=0)
+    Pt_smooth = jnp.concatenate([P_head, P_filt[-1:]], axis=0)
+    return at_smooth, Pt_smooth

@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `kalman_rts_smoother_1d_ekf_st` in `bunobee.models.ssp.kalman_1d_st_ekf` — an extended RTS smoother for the
+  multi-series EKF (#212), taking `kalman_filter_1d_ekf_st`'s arguments (fusion, `mask` and `positivity` included)
+  and returning the smoothed a-space state means and full covariances over the fitted steps. With no positivity
+  states it equals `kalman_rts_smoother_1d_st` run with `P0 + diag(σ_q²)`; with them it is the usual
+  extended-smoother approximation. The smoothed moments at the last step are the filtered ones.
 - `bunobee.models.ssp.StateSpace`, a frozen container of the filter-scale arrays of one SSP fit (#211): `a0 (S,)`,
   `P0 (S,)` and `sigma_q (S,)`, both diagonal, `Z (T, N, S)`, `sigma_h (N,)`, `positivity (S,)` and optional
   `a_obs` / `P_obs (T, S)`, given together. It reads `S`, `N`, `T` from `Z` and checks every shape once when built,
