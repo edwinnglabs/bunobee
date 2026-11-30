@@ -100,6 +100,15 @@ def _unwrap(ssp_priors: xr.Dataset | SspPrior) -> xr.Dataset:
     return ssp_priors.dataset if isinstance(ssp_priors, SspPrior) else ssp_priors
 
 
+def _with_full_P0(prior: xr.Dataset) -> xr.Dataset:
+    """Return ``prior`` with a full ``(state, state_dual)`` ``P0``; a diagonal ``(state,)`` one is expanded."""
+    P0 = np.asarray(prior["P0"].values, dtype=float)
+    if P0.ndim == 2:
+        return prior
+    state = prior.coords["state"].values if "state" in prior.coords else np.arange(P0.shape[0])
+    return prior.assign(P0=(("state", "state_dual"), np.diag(P0))).assign_coords(state_dual=state)
+
+
 def validate_prior(
     ssp_priors: xr.Dataset | SspPrior, *, require_init: bool = True, require_sigma_q: bool = False
 ) -> None:
