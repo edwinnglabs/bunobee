@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.models.ssp.StateSpace`, a frozen container of the filter-scale arrays of one SSP fit (#211): `a0 (S,)`,
+  `P0 (S,)` and `sigma_q (S,)`, both diagonal, `Z (T, N, S)`, `sigma_h (N,)`, `positivity (S,)` and optional
+  `a_obs` / `P_obs (T, S)`, given together. It reads `S`, `N`, `T` from `Z` and checks every shape once when built,
+  raising a `ValueError` that names the field and its expected shape. It is a JAX pytree, so it passes through
+  `jax.jit` and `jax.vmap`; JAX rebuilds it without the check, so a stacked batch of them can be mapped over. No
+  transition matrix: the states are random walks.
 - `HierarchicalCount.predict(..., in_sample=True)` puts count draws of the training days in front of the forecast
   (#210): posterior predictive draws of the fitted model, from the fitted terms (the walk's and the shocks' training
   sites included) and the gate of `fit`, so a fit can be checked against its training counts. `time` is then
