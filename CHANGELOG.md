@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SSP.predict(Z_future, ..., in_sample=True)` puts draws of the training steps in front of the forecast (#215).
+  For each posterior draw of `sigma_h` and `sigma_q`, the filter's `smooth` reruns on the training data, and
+  `mu_samples` is `Z . natural(at_smooth)`. With `noise_embed=True`, the draw's observation noise
+  `N(0, sigma_h²)` is added to give the in-sample predictive distribution of the training `y`, which
+  `idata_["mu"]` (the filtered mean, without noise) is not. `time` is then `0 .. T+h-1`, with `in_sample` `True`
+  on the `T` training steps, and a `Z_future` with 0 steps gives the in-sample draws alone. The forecast steps are
+  the draws of `in_sample=False` with the same seed, draw for draw: the training steps' noise comes from a NumPy
+  generator of their own. `fit` now keeps its filter inputs for the smoother.
 - A `Filter` protocol in `bunobee.models.ssp.filters`, exported from `bunobee.models.ssp`, with two filters
   `EKF(exponent=0.5, match="mean")` and `Linear()` (#213). A filter owns what depends on it: its forecast `link` (`"exp"` /
   `"identity"`), `check(ss)` of a `StateSpace`, `prepare(prior)` (the a-space transform `transform_to_ekf_st` for

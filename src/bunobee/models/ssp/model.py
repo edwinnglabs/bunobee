@@ -21,23 +21,32 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import numpyro
 import xarray as xr
 from numpyro import distributions as dist
 
-from bunobee.models.base import Forecaster
+from bunobee.models.base import TIME_DIM, Forecaster
 from bunobee.models.inference import MAP, NUTS, SVI, Inference
 from bunobee.models.ssp.filters import EKF, Filter
 from bunobee.models.ssp.posterior import posterior_to_xarray
 from bunobee.models.ssp.prior import SspPrior
 from bunobee.models.ssp.state_space import StateSpace
 from bunobee.models.ssp.transforms import _unwrap, validate_prior
+from bunobee.utils import flatten_front_dim
 
 #: The attributes and methods :class:`SSP` needs from its filter; see :class:`~bunobee.models.ssp.filters.Filter`.
 _FILTER_MEMBERS = ("link", "check", "prepare", "filter", "smooth", "natural", "forecast")
 
+
+#: The variables and dims of a forecast that ``predict(in_sample=True)`` puts the training steps in front of.
+_FORECAST_VARS = ("forecast_samples", "mu_samples", "eps_samples")
+_FORECAST_DIMS = ("sample", TIME_DIM, "series")
+
+#: Posterior draws smoothed at once by ``predict(in_sample=True)``; each holds ``(T, S, S)`` covariances.
+_SMOOTH_BATCH = 50
 
 #: The posterior dim of a compressed ``(2,)`` ``sigma_q_raw``: the first state's drift, then the shared one.
 SIGMA_Q_GROUP_DIM = "sigma_q_group"
@@ -110,6 +119,7 @@ class SSP(Forecaster):
     >>> model = SSP(prior, filter=EKF(exponent=1.0))  # doctest: +SKIP
     >>> model.fit(y, Z, mcmc_args={"num_warmup": 200, "num_samples": 200})  # doctest: +SKIP
     >>> forecast = model.predict(Z_future, noise_embed=True)  # doctest: +SKIP
+    >>> with_fit = model.predict(Z_future, noise_embed=True, in_sample=True)  # training steps first  # doctest: +SKIP
     >>> SSP(prior, filter=Linear(), inference=SVI(steps=3000)).fit(y, Z).predict(Z_future)  # doctest: +SKIP
     >>> plot_states(model.idata_, dates, state_labels, states_key="at_nat")  # doctest: +SKIP
     """
@@ -138,6 +148,7 @@ class SSP(Forecaster):
         self._P0 = _diagonal_P0(self.filter_prior, f"the prior {type(self.filter).__name__}.prepare returned")
         self._sigma_q_prior_dim = _check_sigma_q_block(self.filter_prior, self.sigma_q_family)
         self._single_series = False
+        self._train_inputs: dict[str, Any] | None = None
 
     @property
     def n_states(self) -> int:
@@ -280,6 +291,8 @@ class SSP(Forecaster):
             inputs, n_train=n_steps, mcmc_args=mcmc_args, seed=seed, context={"n_steps": n_steps, "n_series": n_series}
         )
         self._single_series = single
+        # The smoother of predict(in_sample=True) reruns on the fit's data under each posterior draw.
+        self._train_inputs = inputs
         return self
 
     def _sdy(self, y: np.ndarray) -> np.ndarray:
@@ -328,6 +341,7 @@ class SSP(Forecaster):
         method: str = "replay",
         noise_embed: bool = False,
         transform_callback: Callable | None = None,
+        in_sample: bool = False,
         seed: int = 0,
     ) -> xr.Dataset:
         """Forecast the fitted posterior with the filter's :meth:`~bunobee.models.ssp.filters.Filter.forecast`.
@@ -336,28 +350,51 @@ class SSP(Forecaster):
         transform_callback=..., seed=...)`` returns, with its ``time`` labelled as below. The built-in filters
         forecast with :func:`~bunobee.models.ssp.forecast.forecast_ssp` under their own ``link`` (and ``exponent``).
 
+        With ``in_sample=True`` the ``T`` training steps come first, as draws of the in-sample predictive
+        distribution. For each posterior draw of ``sigma_h`` and ``sigma_q``, the filter's
+        :meth:`~bunobee.models.ssp.filters.Filter.smooth` reruns on the training data. Then ``mu_samples`` is
+        ``Z . natural(at_smooth)`` at each training step, and with ``noise_embed`` the observation noise
+        ``N(0, sigma_h**2)`` of that draw is added to it. Without ``noise_embed``, ``forecast_samples`` is the
+        smoothed mean, as on the forecast steps. Unlike ``idata_["mu"]``, which reads the filtered states, the
+        smoothed states condition on every training step. The forecast steps are the same draws as with ``in_sample=False`` and the same
+        seed, because the training steps' noise comes from a ``numpy`` generator of their own.
+
         Parameters
         ----------
         Z_future : np.ndarray
             Future design, ``(horizon, n_series, n_states)``, or ``(horizon, n_states)`` after a one-series fit.
-            :func:`~bunobee.models.ssp.forecast.build_forecast_design` continues a training design.
+            :func:`~bunobee.models.ssp.forecast.build_forecast_design` continues a training design. ``horizon`` may
+            be 0 with ``in_sample=True``, for the in-sample draws alone.
         method : str
             How the future state path is propagated, by default ``"replay"``; the built-in filters also take
             ``"filter"``.
         noise_embed : bool
-            Add the observation noise to ``forecast_samples``, by default ``False``.
+            Add the observation noise to ``forecast_samples``, on the training steps too with ``in_sample``, by
+            default ``False``. The in-sample predictive distribution of the training ``y`` needs it.
         transform_callback : Callable | None
-            Applied to ``forecast_samples`` only, e.g. to undo a normalisation.
+            Applied to ``forecast_samples`` only, e.g. to undo a normalisation, on the training steps too.
+        in_sample : bool
+            Put draws of the training steps, from the filter's smoothed states, in front of the forecast. By default
+            ``False``: only the forecast steps, as the filter's ``forecast`` returns them.
         seed : int
-            Seed of the forecast's ``numpy`` generator, by default 0.
+            Seed of the forecast's ``numpy`` generator, by default 0. The training steps' noise uses
+            ``numpy.random.default_rng([seed, 1])``.
 
         Returns
         -------
         xr.Dataset
             ``forecast_samples`` and ``mu_samples`` (plus ``eps_samples`` with ``noise_embed``), dims
             ``(sample, time, series)``. ``time`` counts steps from the training start, so after ``T`` training steps
-            it is ``T .. T+horizon-1``, and the boolean ``in_sample`` coord along it is all ``False``. A filter's
-            own ``forecast`` gets the same labels on whatever it returns.
+            it is ``T .. T+horizon-1``, or ``0 .. T+horizon-1`` with ``in_sample=True``, and the boolean
+            ``in_sample`` coord along it marks the training steps. A filter's own ``forecast`` gets the same labels
+            on whatever it returns. A training step is NaN wherever the training ``Z`` is NaN, which :meth:`fit`
+            allows only at a missing ``y``.
+
+        Raises
+        ------
+        ValueError
+            With ``in_sample=True``, if the filter's ``forecast`` does not return ``(sample, time, series)``
+            variables, or returns a variable other than ``forecast_samples``, ``mu_samples`` and ``eps_samples``.
         """
         Z_future = np.asarray(Z_future, dtype=float)
         if self._single_series and Z_future.ndim == 2:
@@ -370,7 +407,69 @@ class SSP(Forecaster):
             transform_callback=transform_callback,
             seed=seed,
         )
-        return self._with_time(forecast)
+        if not in_sample:
+            return self._with_time(forecast)
+        past = self._in_sample(forecast, noise_embed=noise_embed, transform_callback=transform_callback, seed=seed)
+        joined = xr.concat([past, forecast.drop_vars(TIME_DIM, errors="ignore")], dim=TIME_DIM)
+        return self._with_time(joined, in_sample=True)
+
+    def _in_sample(
+        self, forecast: xr.Dataset, *, noise_embed: bool, transform_callback: Callable | None, seed: int
+    ) -> xr.Dataset:
+        """Draws of the training steps, in the layout of ``forecast``, from the filter's smoothed states.
+
+        Returns
+        -------
+        xr.Dataset
+            The variables of ``forecast`` over ``(sample, time, series)`` with ``T`` training steps, and the
+            ``sample`` / ``series`` coords of ``forecast``.
+        """
+        extra = sorted(set(forecast.data_vars) - set(_FORECAST_VARS))
+        bad_dims = [name for name in forecast.data_vars if forecast[name].dims != _FORECAST_DIMS]
+        if extra or bad_dims:
+            raise ValueError(
+                f"SSP: predict(in_sample=True) puts draws of the training steps in front of the forecast of "
+                f"{type(self.filter).__name__}, so the forecast must hold only {list(_FORECAST_VARS)} over "
+                f"{_FORECAST_DIMS}; got the variables {extra} and the dims of {bad_dims}"
+            )
+        inputs = self._train_inputs
+        idata = self.idata_
+        sigma_h = flatten_front_dim(np.asarray(idata["sigma_h"].values), n=2)
+        sigma_q = flatten_front_dim(np.asarray(idata["sigma_q"].values), n=2)
+        Z, positivity = inputs["Z"], inputs["positivity"]
+
+        def smoothed_mu(draw: tuple[jnp.ndarray, jnp.ndarray]) -> jnp.ndarray:
+            sh, sq = draw
+            ss = StateSpace(
+                a0=inputs["a0"],
+                P0=inputs["P0"],
+                Z=Z,
+                sigma_h=sh,
+                sigma_q=sq,
+                positivity=positivity,
+                a_obs=inputs["a_obs"],
+                P_obs=inputs["P_obs"],
+            )
+            at_smooth, _ = self.filter.smooth(ss, inputs["y"], inputs["mask"])
+            return jnp.einsum("tjs,ts->tj", Z, self.filter.natural(at_smooth, positivity))
+
+        draws = (jnp.asarray(sigma_h), jnp.asarray(sigma_q))
+        mu = np.asarray(jax.lax.map(smoothed_mu, draws, batch_size=_SMOOTH_BATCH), dtype=float)
+        data_vars = {"mu_samples": mu}
+        if noise_embed:
+            # A generator of their own, so the forecast steps keep the draws of in_sample=False.
+            rng = np.random.default_rng([seed, 1])
+            eps = rng.standard_normal(mu.shape) * sigma_h[:, None, :]
+            data_vars["eps_samples"] = eps
+            samples = mu + eps
+        else:
+            samples = mu.copy()
+        if transform_callback is not None:
+            samples = transform_callback(samples)
+        data_vars["forecast_samples"] = np.asarray(samples)
+        past = xr.Dataset({name: (_FORECAST_DIMS, data_vars[name]) for name in forecast.data_vars})
+        coords = {dim: forecast.coords[dim] for dim in ("sample", "series") if dim in forecast.coords}
+        return past.assign_coords(coords)
 
 
 def _check_filter(filter: object) -> Filter:
