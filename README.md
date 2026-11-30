@@ -177,8 +177,9 @@ above for you from a natural-scale prior. It puts `Beta(2, 10) * sdy` on each se
 prior from the prior's `sigma_q` block. The filter is an object, `EKF(exponent=..., match=...)` (the default) or
 `Linear()`, and it fixes the positivity mechanism and how the posterior is forecast. `DLT` gives the same
 posterior as `run_dlt_model` and forecasts with the hyperparameters it was fitted with. Both `predict`s return `forecast_samples` and `mu_samples` (plus `eps_samples` with `noise_embed`) as
-`(sample, time, series)` over the horizon; a `DLT` forecast is one series, and `in_sample=True` adds the training
-steps. Every `predict` takes the forecast steps only: `DLT.predict(horizon=h)`, or `covariates_future` with the `h`
+`(sample, time, series)` over the horizon; a `DLT` forecast is one series. With `in_sample=True` both put the
+training steps first: `SSP` draws them from the filter's smoothed states, plus the observation noise with
+`noise_embed=True`, to check a fit against its training `y`. Every `predict` takes the forecast steps only: `DLT.predict(horizon=h)`, or `covariates_future` with the `h`
 forecast rows of a regression fit, whose training covariates are kept from `fit`. Every model's `time` counts steps
 from the training start, so after `T` training steps a forecast's `time` is `T, T+1, ...`, and a boolean `in_sample`
 coordinate marks the training steps. The posterior is on `idata_` and the sampler on `mcmc_`:

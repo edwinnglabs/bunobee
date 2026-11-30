@@ -511,6 +511,123 @@ class TestSSPPredict:
             SSP(_prior()).predict(Z[N_STEPS:])
 
 
+@pytest.fixture(scope="module")
+def drifting_panel() -> tuple[np.ndarray, np.ndarray]:
+    """A ``(y, Z)`` panel drawn from the SSP itself: states that walk, ``sigma_h = 0.1`` on every series."""
+    n_steps, n_series = 60, 6
+    rng = np.random.default_rng(1)
+    a = np.array([1.0, 0.4, 0.2]) + np.cumsum(rng.normal(scale=[0.03, 0.01, 0.01], size=(n_steps, 3)), axis=0)
+    a[:, 1:] = np.abs(a[:, 1:])
+    Z = np.concatenate([np.ones((n_steps, n_series, 1)), rng.uniform(0.5, 1.5, size=(n_steps, n_series, 2))], axis=-1)
+    y = np.einsum("tjs,ts->tj", Z, a) + rng.normal(scale=0.1, size=(n_steps, n_series))
+    return y, Z
+
+
+class TestSSPInSample:
+    @pytest.mark.parametrize("filter", [EKF(exponent=EXPONENT), Linear()], ids=["ekf", "linear"])
+    def test_in_sample_draws_cover_the_training_y(self, drifting_panel, filter):
+        y, Z = drifting_panel
+        model = SSP(_prior(anchors=False), filter=filter).fit(
+            y, Z, mcmc_args={**MCMC_ARGS, "num_warmup": 200, "num_samples": 200}
+        )
+        draws = model.predict(Z[:0], in_sample=True, noise_embed=True, seed=2)["forecast_samples"].values
+        assert draws.shape == (200, *y.shape)
+        for level in (0.8, 0.9):
+            low, high = np.quantile(draws, [(1 - level) / 2, (1 + level) / 2], axis=0)
+            coverage = ((y >= low) & (y <= high)).mean()
+            assert abs(coverage - level) < 0.06, (level, coverage)
+        # The smoothed mean alone, without the observation noise, is far too narrow to cover y.
+        mean = model.predict(Z[:0], in_sample=True, seed=2)["forecast_samples"].values
+        low, high = np.quantile(mean, [0.05, 0.95], axis=0)
+        assert ((y >= low) & (y <= high)).mean() < 0.5
+
+    @pytest.mark.parametrize("noise_embed", [True, False])
+    @pytest.mark.parametrize("fit_name", ["ekf_fit", "linear_fit"])
+    def test_forecast_steps_are_those_of_in_sample_false(self, request, panel, fit_name, noise_embed):
+        model = request.getfixturevalue(fit_name)
+        _, Z = panel
+        forecast = model.predict(Z[N_STEPS:], noise_embed=noise_embed, seed=5)
+        both = model.predict(Z[N_STEPS:], noise_embed=noise_embed, seed=5, in_sample=True)
+        np.testing.assert_array_equal(both["time"].values, np.arange(N_STEPS + HORIZON))
+        np.testing.assert_array_equal(both["in_sample"].values, np.arange(N_STEPS + HORIZON) < N_STEPS)
+        xr.testing.assert_identical(both.isel(time=slice(N_STEPS, None)), forecast)
+        assert set(both.data_vars) == set(forecast.data_vars)
+        assert np.isfinite(both["forecast_samples"].values).all()
+
+    @pytest.mark.parametrize("fit_name", ["ekf_fit", "linear_fit"])
+    def test_training_steps_are_the_smoothed_mean_plus_noise(self, request, panel, fit_name):
+        model = request.getfixturevalue(fit_name)
+        y, Z = panel
+        past = model.predict(Z[N_STEPS:N_STEPS], noise_embed=True, seed=5, in_sample=True)
+        assert past.sizes["time"] == N_STEPS
+        assert past["in_sample"].values.all()
+        draw = model.idata_.isel(chain=0, draw=3)
+        ss = StateSpace(
+            a0=model.filter_prior["a0"].values,
+            P0=model._P0,
+            Z=Z[:N_STEPS],
+            sigma_h=draw["sigma_h"].values,
+            sigma_q=draw["sigma_q"].values,
+            positivity=model.filter_prior["positivity"].values,
+            a_obs=model.filter_prior["a_obs"].values,
+            P_obs=model.filter_prior["P_obs"].values,
+        )
+        at_smooth, _ = model.filter.smooth(ss, jnp.asarray(y[:N_STEPS]))
+        mu = np.einsum("tjs,ts->tj", Z[:N_STEPS], model.filter.natural(at_smooth, ss.positivity))
+        np.testing.assert_allclose(past["mu_samples"].values[3], mu, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(
+            past["forecast_samples"].values, past["mu_samples"].values + past["eps_samples"].values, atol=1e-12
+        )
+        # The noise of the training steps has the scale of each draw's sigma_h.
+        scale = past["eps_samples"].std(("time", "series")).values / model.idata_["sigma_h"].values[0].mean(-1)
+        assert 0.7 < np.median(scale) < 1.3
+
+    def test_transform_callback_applies_to_the_training_steps(self, panel, ekf_fit):
+        _, Z = panel
+        plain = ekf_fit.predict(Z[N_STEPS:], noise_embed=True, seed=1, in_sample=True)
+        doubled = ekf_fit.predict(
+            Z[N_STEPS:], noise_embed=True, seed=1, in_sample=True, transform_callback=lambda x: 2 * x
+        )
+        np.testing.assert_allclose(doubled["forecast_samples"].values, 2 * plain["forecast_samples"].values)
+        xr.testing.assert_identical(doubled["mu_samples"], plain["mu_samples"])
+
+    def test_missing_observations(self, panel):
+        y, Z = panel
+        y_gappy = y[:N_STEPS].copy()
+        y_gappy[10:15, 0] = np.nan
+        model = SSP(_prior(), filter=EKF(exponent=EXPONENT)).fit(y_gappy, Z[:N_STEPS], mcmc_args=MCMC_ARGS)
+        past = model.predict(Z[N_STEPS:N_STEPS], noise_embed=True, in_sample=True)
+        assert np.isfinite(past["forecast_samples"].values).all()
+
+    def test_one_series(self, panel):
+        y, Z = panel
+        prior = _prior(anchors=False).drop_vars("series")
+        model = SSP(prior, filter=EKF(exponent=EXPONENT)).fit(y[:N_STEPS, 0], Z[:N_STEPS, 0], mcmc_args=MCMC_ARGS)
+        both = model.predict(Z[N_STEPS:, 0], in_sample=True)
+        assert both["forecast_samples"].shape == (MCMC_ARGS["num_samples"], N_STEPS + HORIZON, 1)
+
+    def test_user_filter(self, panel):
+        y, Z = panel
+        model = SSP(_prior(), filter=Damped(), inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
+        both = model.predict(Z[N_STEPS:], in_sample=True)
+        assert set(both.data_vars) == {"forecast_samples", "mu_samples"}
+        assert both["forecast_samples"].dims == ("sample", "time", "series")
+        assert both.sizes["time"] == N_STEPS + HORIZON
+        assert np.isfinite(both["forecast_samples"].values).all()
+
+    def test_user_forecast_with_other_variables_raises(self, panel):
+        class Extra(Damped):
+            def forecast(self, idata, Z_future, **kwargs):
+                forecast = super().forecast(idata, Z_future, **kwargs)
+                return forecast.assign(states=forecast["mu_samples"])
+
+        y, Z = panel
+        model = SSP(_prior(), filter=Extra(), inference=MAP(steps=10)).fit(y[:N_STEPS], Z[:N_STEPS])
+        assert "states" in model.predict(Z[N_STEPS:])
+        with pytest.raises(ValueError, match=r"variables \['states'\]"):
+            model.predict(Z[N_STEPS:], in_sample=True)
+
+
 class TestSSPInference:
     def test_nuts_inference_matches_mcmc_args(self, panel, ekf_fit):
         y, Z = panel
