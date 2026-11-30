@@ -15,7 +15,7 @@ import pytest
 import xarray as xr
 
 from bunobee import Hierarchy, Level, aggregate_draws, draw_quantiles, level_scores, reorder_draws
-from bunobee.models.ssp import SSP
+from bunobee.models.ssp import SSP, Linear
 
 N_SAMPLE, N_TIME = 7, 5
 LEVELS = {"total": [], "store": ["store_id"], "dept": ["dept_id"], "store_dept": ["store_id", "dept_id"]}
@@ -384,7 +384,7 @@ def test_ssp_predict_goes_through_without_reshaping(meta, hierarchy):
     n_steps, horizon = 30, 4
     y, Z, prior = _ssp_panel(meta, n_steps, horizon)
     mcmc_args = {"num_warmup": 20, "num_samples": 20, "num_chains": 1, "progress_bar": False}
-    forecast = SSP(prior, filter="linear").fit(y[:n_steps], Z[:n_steps], mcmc_args=mcmc_args).predict(Z[n_steps:])
+    forecast = SSP(prior, filter=Linear()).fit(y[:n_steps], Z[:n_steps], mcmc_args=mcmc_args).predict(Z[n_steps:])
 
     out = aggregate_draws(forecast, hierarchy)
     draws = forecast["forecast_samples"].values

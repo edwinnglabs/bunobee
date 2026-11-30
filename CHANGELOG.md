@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `natural(a, positivity)` (the clipped `exp(k * a)` map for `EKF`, the identity for `Linear`) and
   `forecast(idata, Z_future, ...)`, which is `forecast_ssp` with the filter's link and raises on a posterior whose
   `link` / `exponent` attrs name another filter. The filters wrap the multi-series kernels and their RTS smoothers;
-  `SSP` does not use them yet.
+  `SSP` runs on them (#214).
 - `kalman_rts_smoother_1d_ekf_st` in `bunobee.models.ssp.kalman_1d_st_ekf` — an extended RTS smoother for the
   multi-series EKF (#212), taking `kalman_filter_1d_ekf_st`'s arguments (fusion, `mask` and `positivity` included)
   and returning the smoothed a-space state means and full covariances over the fitted steps. With no positivity
@@ -226,6 +226,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (since 0.0.7.dev2):** `SSP` takes its filter as an object, `SSP(prior, filter=EKF(exponent=k,
+  match=m))` (the default `EKF()`) or `SSP(prior, filter=Linear())` (#214). The model moves the prior with the
+  filter's `prepare`, builds a `StateSpace` from each draw, runs the filter's `filter` as the likelihood and its
+  `natural` for `at_nat` / `mu`, calls its `check` once per `fit` before inference, and `predict` calls its
+  `forecast`. Any object with the members of `Filter` works, with no base class. Fits and forecasts are those of
+  `filter="ekf", exponent=k` and `filter="linear"` at the same seeds, draw for draw. `idata_.attrs["filter"]` is the
+  filter's class name (`"EKF"`, `"Linear"`) instead of its kernel's, and `exponent` is recorded only for a filter
+  that has one, so no longer under `Linear`. A full `(state, state_dual)` `P0` with non-zero off-diagonal entries
+  raises `ValueError`: the state space holds one variance per state. The names `"ekf"` / `"linear"` raise
+  `TypeError`.
 - **Breaking (since 0.0.7.dev2):** `DLT.predict(horizon=h, covariates_future=<h rows>)` takes the forecast steps only,
   as `SSP.predict` and `HierarchicalCount.predict` do (#209). Its `end_step` (the total number of steps) and
   `covariates_df` (the covariates of every step, the training ones included) are gone: the training covariates are
@@ -278,6 +288,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- `SSP`'s `exponent` and `match` arguments (now `EKF`'s), its `filter_spec` attribute, and `FILTERS`, `FilterSpec`,
+  `SspFilter` and `SspForecast` from `bunobee.models.ssp` (#214): a filter of your own implements `Filter` instead.
 - `bunobee.models.m5.m5_ssp_mcmc` (the single-series NUTS fit and its predictor) and `bunobee.models.m5.m5_ssp_reg`
   (`SspReg`, the NUTS regression with a static `X beta`). The comparison of M5 models, its scoring and submission
   scripts, and the research notebooks `ssp_12` and `ssp_13` moved out of this repository. What stays under

@@ -174,9 +174,9 @@ A worked example on a real multi-series panel — fan chart, state path, and per
 
 `SSP` and `DLT` wrap the same models behind one shape: configure, `fit`, `predict`. `SSP` writes the NumPyro model
 above for you from a natural-scale prior. It puts `Beta(2, 10) * sdy` on each series' `sigma_h` and reads `sigma_q`'s
-prior from the prior's `sigma_q` block. The filter name fixes the positivity mechanism and the matching
-`forecast_ssp` link. `DLT` gives the same posterior as `run_dlt_model` and forecasts with the hyperparameters it was
-fitted with. Both `predict`s return `forecast_samples` and `mu_samples` (plus `eps_samples` with `noise_embed`) as
+prior from the prior's `sigma_q` block. The filter is an object, `EKF(exponent=..., match=...)` (the default) or
+`Linear()`, and it fixes the positivity mechanism and how the posterior is forecast. `DLT` gives the same
+posterior as `run_dlt_model` and forecasts with the hyperparameters it was fitted with. Both `predict`s return `forecast_samples` and `mu_samples` (plus `eps_samples` with `noise_embed`) as
 `(sample, time, series)` over the horizon; a `DLT` forecast is one series, and `in_sample=True` adds the training
 steps. Every `predict` takes the forecast steps only: `DLT.predict(horizon=h)`, or `covariates_future` with the `h`
 forecast rows of a regression fit, whose training covariates are kept from `fit`. Every model's `time` counts steps
@@ -188,7 +188,7 @@ import numpy as np
 import xarray as xr
 
 from bunobee.models.dlt import DLT
-from bunobee.models.ssp import SSP, build_forecast_design
+from bunobee.models.ssp import EKF, SSP, build_forecast_design
 
 # Natural-scale prior: a free level and a spend effect kept positive, with Beta(2, 10) * scale on each drift
 prior = xr.Dataset(
@@ -204,7 +204,7 @@ prior = xr.Dataset(
 ).assign_attrs(sigma_q_family="beta")
 
 # y, Z, horizon and rng as in the SSP example above
-model = SSP(prior, filter="ekf", exponent=1.0).fit(y, Z, mcmc_args={"num_warmup": 200, "num_samples": 200})
+model = SSP(prior, filter=EKF(exponent=1.0)).fit(y, Z, mcmc_args={"num_warmup": 200, "num_samples": 200})
 Z_future = build_forecast_design(Z, horizon, covariates_future=rng.uniform(0.5, 1.5, size=(horizon, n_series, 1)))
 forecast = model.predict(Z_future, noise_embed=True)
 print(forecast["forecast_samples"].shape)  # (200, 10, 3) = (n_sample, horizon, n_series)
@@ -214,36 +214,57 @@ print(dlt.predict(horizon=10)["forecast_samples"].shape)  # (200, 10, 1) = (n_sa
 print(dlt.predict(horizon=10, in_sample=True)["forecast_samples"].shape)  # (200, 30, 1) for 20 training steps
 ```
 
-`filter="linear"` uses `kalman_filter_1d_st` instead, which keeps the positivity states on the natural scale and
-floors them. NaN entries of `y` become predict-only steps.
+`filter=Linear()` uses `kalman_filter_1d_st` instead, which keeps the positivity states on the natural scale and
+floors them. NaN entries of `y` become predict-only steps. `P0` is diagonal: a `(state,)` variance per state, or a
+`(state, state_dual)` matrix that is zero off the diagonal; `SSP` raises `ValueError` on correlated initial states.
 
-To fit with a filter of your own, pass a `FilterSpec` instead of a name. The global `FILTERS` dict is left alone.
-`fn` is called with the keywords `SspFilter` lists (plus `exponent` when `nonlinear=True`) and returns
-`(lp, at, ...)`. Without a `forecast`, `predict` runs `forecast_ssp` with the spec's `link`. That is only right for
-a random-walk state with Gaussian observation noise. A filter with other dynamics or another observation model
-needs its own `forecast` (see `SspForecast`), so the forecast follows the model that was fitted. `name` is what goes
-in `idata_.attrs["filter"]`:
+`SSP` builds a `StateSpace` (`a0`, `P0`, `Z`, `sigma_h`, `sigma_q`, `positivity`, `a_obs`, `P_obs`) from each draw
+and hands it to the filter, so a filter of your own is any object with the attributes and methods of the `Filter`
+protocol. It needs no base class. `prepare` moves the natural-scale prior to the filter's scale, `filter` returns
+`(lp, at, Pt)`, `natural` maps the states back, `check` vets the fit's state space once before inference, and
+`predict` calls its `forecast`, so the forecast follows the model that was fitted. `idata_.attrs["filter"]` is the
+class name:
 
 ```python
-import functools
-
-from bunobee.models.ssp import FilterSpec
-from bunobee.models.ssp.kalman_1d_st import kalman_filter_1d_st
+from bunobee.models.ssp import Linear
+from bunobee.models.ssp.kalman_1d_st import kalman_filter_1d_st, kalman_rts_smoother_1d_st
 
 phi = 0.9  # a damped state, a_t = phi * a_{t-1} + eta_t, rather than a random walk
-damped = functools.partial(kalman_filter_1d_st, T=phi * np.eye(2))
 
 
-def damped_forecast(idata, Z_future, *, method, noise_embed, transform_callback, seed):
-    ...  # return forecast_samples / mu_samples over (sample, time, series), as forecast_ssp does
+def kernel_args(ss):
+    return dict(a0=ss.a0, P0=np.diag(ss.P0), Z=ss.Z, sigma_h=ss.sigma_h, sigma_q=ss.sigma_q,
+                positivity=ss.positivity, a_obs=ss.a_obs, P_obs=ss.P_obs)
 
 
-spec = FilterSpec(fn=damped, link="identity", nonlinear=False, forecast=damped_forecast, name="damped")
-forecast = SSP(prior, filter=spec).fit(y, Z).predict(Z_future)  # calls damped_forecast, not forecast_ssp
+class Damped:
+    link = "identity"  # natural-scale states
+
+    def check(self, ss):
+        Linear().check(ss)
+
+    def prepare(self, prior):
+        return prior
+
+    def filter(self, ss, y, mask=None):
+        lp, at, Pt, *_ = kalman_filter_1d_st(logp=True, y=y, mask=mask, T=phi * np.eye(2), **kernel_args(ss))
+        return lp, at, Pt
+
+    def smooth(self, ss, y, mask=None):
+        return kalman_rts_smoother_1d_st(y=y, mask=mask, T=phi * np.eye(2), **kernel_args(ss))
+
+    def natural(self, a, positivity):
+        return a
+
+    def forecast(self, idata, Z_future, *, method="replay", noise_embed=False, transform_callback=None, seed=0):
+        ...  # return forecast_samples / mu_samples over (sample, time, series), as forecast_ssp does
+
+
+forecast = SSP(prior, filter=Damped()).fit(y, Z).predict(Z_future)  # calls Damped.forecast
 ```
 
-`SSP` checks the spec when it is built. It raises `ValueError` if `fn` is not callable, or if `link` is not one of
-`forecast_ssp`'s links and no `forecast` is given.
+`SSP` checks the filter when it is built: it raises `TypeError` if the filter lacks a member of `Filter`, or is a
+name such as `"ekf"`.
 
 Both models fit by NUTS unless told otherwise. `inference=` swaps in variational inference or a point estimate from
 `bunobee.models.inference` (they need the `optim` extra). The posterior keeps its `(chain, draw)` dims either way, so

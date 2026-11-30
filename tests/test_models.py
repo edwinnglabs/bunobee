@@ -26,9 +26,9 @@ from bunobee.models.inference import MAP, SVI
 from bunobee.models.inference import NUTS as NUTSInference
 from bunobee.models.dlt import DLT, make_inference, run_dlt_model
 from bunobee.models.obs import NegBin2, Normal, Poisson, StudentT
-from bunobee.models.ssp import FILTERS, SSP, FilterSpec, transform_to_ekf_st
+from bunobee.models.ssp import EKF, SSP, Filter, Linear, StateSpace, transform_to_ekf_st
 from bunobee.models.ssp.forecast import POSITIVITY_FLOOR
-from bunobee.models.ssp.kalman_1d_st import kalman_filter_1d_st
+from bunobee.models.ssp.kalman_1d_st import kalman_filter_1d_st, kalman_rts_smoother_1d_st
 from bunobee.models.ssp.kalman_1d_st_ekf import kalman_filter_1d_ekf_st
 from bunobee.regression import RegressionScheme
 
@@ -83,13 +83,13 @@ def _prior(family: str = "beta", compressed: bool = True, anchors: bool = True) 
 @pytest.fixture(scope="module")
 def ekf_fit(panel) -> SSP:
     y, Z = panel
-    return SSP(_prior(), filter="ekf", exponent=EXPONENT).fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS)
+    return SSP(_prior(), filter=EKF(exponent=EXPONENT)).fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS)
 
 
 @pytest.fixture(scope="module")
 def linear_fit(panel) -> SSP:
     y, Z = panel
-    return SSP(_prior(), filter="linear").fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS)
+    return SSP(_prior(), filter=Linear()).fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS)
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +113,7 @@ class TestForecaster:
 
     def test_failed_refit_keeps_the_previous_fit(self, panel, monkeypatch):
         y, Z = panel
-        model = SSP(_prior(), exponent=EXPONENT).fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS)
+        model = SSP(_prior(), filter=EKF(exponent=EXPONENT)).fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS)
         before = model.idata_
 
         def _broken(*args, **kwargs):
@@ -373,9 +373,10 @@ class TestDLT:
 # ---------------------------------------------------------------------------
 
 
-def _hand_written_ekf_idata(prior: xr.Dataset, y: np.ndarray, Z: np.ndarray) -> dict:
-    """The ``ssp_06`` NUTS model, written out by hand as the prototypes do."""
-    prior_ekf = transform_to_ekf_st(prior.assign(P0=(("state", "state_dual"), np.diag(prior["P0"].values))), EXPONENT)
+def _hand_written_idata(prior: xr.Dataset, y: np.ndarray, Z: np.ndarray, linear: bool = False) -> dict:
+    """The ``ssp_05`` (linear) / ``ssp_06`` (EKF) NUTS model, written out by hand as the prototypes do."""
+    full = prior.assign(P0=(("state", "state_dual"), np.diag(prior["P0"].values)))
+    prior_ekf = full if linear else transform_to_ekf_st(full, EXPONENT)
     a0 = jnp.asarray(prior_ekf["a0"].values)
     P0 = jnp.asarray(prior_ekf["P0"].values)
     a_obs = jnp.asarray(prior_ekf["a_obs"].values)
@@ -395,7 +396,8 @@ def _hand_written_ekf_idata(prior: xr.Dataset, y: np.ndarray, Z: np.ndarray) -> 
         sigma_q = numpyro.deterministic(
             "sigma_q", jnp.concatenate([sigma_q_compressed[:1], jnp.full(n_states - 1, sigma_q_compressed[1])])
         )
-        lp, at, *_ = kalman_filter_1d_ekf_st(
+        kernel = kalman_filter_1d_st if linear else functools.partial(kalman_filter_1d_ekf_st, exponent=EXPONENT)
+        lp, at, *_ = kernel(
             a0=a0,
             P0=P0,
             Z=jnp.asarray(Z),
@@ -403,7 +405,6 @@ def _hand_written_ekf_idata(prior: xr.Dataset, y: np.ndarray, Z: np.ndarray) -> 
             sigma_q=sigma_q,
             y=jnp.asarray(y),
             logp=True,
-            exponent=EXPONENT,
             positivity=positivity,
             a_obs=a_obs,
             P_obs=P_obs,
@@ -417,11 +418,13 @@ def _hand_written_ekf_idata(prior: xr.Dataset, y: np.ndarray, Z: np.ndarray) -> 
 
 
 class TestSSPFit:
-    def test_matches_the_hand_written_prototype_model(self, panel, ekf_fit):
+    @pytest.mark.parametrize("fit_name", ["ekf_fit", "linear_fit"])
+    def test_matches_the_hand_written_prototype_model(self, request, panel, fit_name):
         y, Z = panel
-        expected = _hand_written_ekf_idata(_prior(), y[:N_STEPS], Z[:N_STEPS])
+        fit = request.getfixturevalue(fit_name)
+        expected = _hand_written_idata(_prior(), y[:N_STEPS], Z[:N_STEPS], linear=fit_name == "linear_fit")
         for name in ("sigma_h", "sigma_q", "at"):
-            np.testing.assert_allclose(ekf_fit.idata_[name].values, np.asarray(expected[name]), rtol=1e-5)
+            np.testing.assert_allclose(fit.idata_[name].values, np.asarray(expected[name]), rtol=1e-5)
 
     def test_posterior_layout(self, ekf_fit):
         idata = ekf_fit.idata_
@@ -437,7 +440,7 @@ class TestSSPFit:
         assert idata.attrs == {
             "exponent": EXPONENT,
             "link": "exp",
-            "filter": "kalman_filter_1d_ekf_st",
+            "filter": "EKF",
             "inference": "NUTS",
         }
         np.testing.assert_array_equal(idata["positivity"].values, [False, True, True])
@@ -462,13 +465,13 @@ class TestSSPFit:
     def test_linear_filter_floors_the_positivity_states(self, linear_fit):
         idata = linear_fit.idata_
         assert idata.attrs["link"] == "identity"
-        assert idata.attrs["filter"] == "kalman_filter_1d_st"
+        assert idata.attrs == {"link": "identity", "filter": "Linear", "inference": "NUTS"}
         assert "at_nat" not in idata
         assert (idata["at"].values[..., 1:] >= POSITIVITY_FLOOR).all()
 
     def test_truncated_normal_sigma_q_per_state(self, panel):
         y, Z = panel
-        model = SSP(_prior("truncated_normal", compressed=False), exponent=EXPONENT)
+        model = SSP(_prior("truncated_normal", compressed=False), filter=EKF(exponent=EXPONENT))
         idata = model.fit(y[:N_STEPS], Z[:N_STEPS], mcmc_args=MCMC_ARGS).idata_
         assert idata["sigma_q_raw"].dims == ("chain", "draw", "state")
         assert (idata["sigma_q"].values > 0).all()
@@ -477,14 +480,14 @@ class TestSSPFit:
         y, Z = panel
         y_gappy = y[:N_STEPS].copy()
         y_gappy[10:15, 0] = np.nan
-        idata = SSP(_prior(), exponent=EXPONENT).fit(y_gappy, Z[:N_STEPS], mcmc_args=MCMC_ARGS).idata_
+        idata = SSP(_prior(), filter=EKF(exponent=EXPONENT)).fit(y_gappy, Z[:N_STEPS], mcmc_args=MCMC_ARGS).idata_
         assert np.isfinite(idata["at"].values).all()
         assert np.isfinite(idata["sigma_h"].values).all()
 
     def test_one_series(self, panel):
         y, Z = panel
         prior = _prior(anchors=False).drop_vars("series")
-        model = SSP(prior, exponent=EXPONENT).fit(y[:N_STEPS, 0], Z[:N_STEPS, 0], mcmc_args=MCMC_ARGS)
+        model = SSP(prior, filter=EKF(exponent=EXPONENT)).fit(y[:N_STEPS, 0], Z[:N_STEPS, 0], mcmc_args=MCMC_ARGS)
         assert model.idata_.sizes["series"] == 1
         forecast = model.predict(Z[N_STEPS:, 0])
         assert forecast["forecast_samples"].shape == (MCMC_ARGS["num_samples"], HORIZON, 1)
@@ -511,14 +514,16 @@ class TestSSPPredict:
 class TestSSPInference:
     def test_nuts_inference_matches_mcmc_args(self, panel, ekf_fit):
         y, Z = panel
-        model = SSP(_prior(), exponent=EXPONENT, inference=NUTSInference(**MCMC_ARGS)).fit(y[:N_STEPS], Z[:N_STEPS])
+        model = SSP(_prior(), filter=EKF(exponent=EXPONENT), inference=NUTSInference(**MCMC_ARGS)).fit(
+            y[:N_STEPS], Z[:N_STEPS]
+        )
         xr.testing.assert_identical(model.idata_, ekf_fit.idata_)
 
     @pytest.mark.parametrize("inference", [MAP(steps=200), SVI(steps=200, num_draws=20)], ids=["map", "svi"])
-    @pytest.mark.parametrize("filter", ["ekf", "linear"])
+    @pytest.mark.parametrize("filter", [EKF(exponent=EXPONENT), Linear()], ids=["ekf", "linear"])
     def test_svi_and_map_fit_and_predict(self, panel, inference, filter):
         y, Z = panel
-        model = SSP(_prior(), filter=filter, exponent=EXPONENT, inference=inference).fit(y[:N_STEPS], Z[:N_STEPS])
+        model = SSP(_prior(), filter=filter, inference=inference).fit(y[:N_STEPS], Z[:N_STEPS])
         idata = model.idata_
         assert idata["at"].dims == ("chain", "draw", "time", "state")
         assert idata["sigma_h"].dims == ("chain", "draw", "series")
@@ -547,9 +552,28 @@ class TestSSPInference:
 
 
 class TestSSPValidation:
-    def test_unknown_filter(self):
-        with pytest.raises(ValueError, match="filter must be one of"):
-            SSP(_prior(), filter="particle")
+    @pytest.mark.parametrize("name", ["ekf", "linear"])
+    def test_a_filter_name_raises(self, name):
+        with pytest.raises(TypeError, match=r"got the name .* pass EKF\(exponent=\.\.\., match=\.\.\.\) or Linear\(\)"):
+            SSP(_prior(), filter=name)
+
+    def test_full_P0_with_off_diagonal_entries_raises(self):
+        P0 = np.diag(_prior()["P0"].values)
+        P0[1, 2] = P0[2, 1] = 0.01
+        prior = _prior().assign(P0=(("state", "state_dual"), P0)).assign_coords(state_dual=STATES)
+        with pytest.raises(ValueError, match=r"off-diagonal entries, e\.g\. P0\['spend_1', 'spend_2'\] = 0\.01"):
+            SSP(prior, filter=Linear())
+        with pytest.raises(ValueError, match="off-diagonal"):
+            SSP(prior, filter=EKF())
+
+    @pytest.mark.parametrize("filter", [EKF(exponent=EXPONENT), Linear()], ids=["ekf", "linear"])
+    def test_full_diagonal_P0_fits_as_the_diagonal_one(self, panel, filter):
+        y, Z = panel
+        prior = _prior()
+        full = prior.assign(P0=(("state", "state_dual"), np.diag(prior["P0"].values))).assign_coords(state_dual=STATES)
+        by_full = SSP(full, filter=filter, inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
+        by_diag = SSP(prior, filter=filter, inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
+        xr.testing.assert_identical(by_full.idata_, by_diag.idata_)
 
     def test_prior_without_a_sigma_q_block(self):
         prior = _prior().drop_vars(["sigma_q_alpha_prior", "sigma_q_beta_prior", "sigma_q_scale_prior"])
@@ -562,7 +586,7 @@ class TestSSPValidation:
         prior = prior.assign(sigma_q_alpha_prior=(("extra",), np.full(4, 2.0)))
         prior = prior.assign(sigma_q_beta_prior=(("extra",), np.full(4, 10.0)))
         with pytest.raises(ValueError, match="shape"):
-            SSP(prior, filter="linear")
+            SSP(prior, filter=Linear())
 
     def test_design_with_the_wrong_number_of_states(self, panel):
         y, Z = panel
@@ -628,86 +652,124 @@ class TestForecastTime:
 PHI = 0.5
 
 
-def _damped_forecast(idata, Z_future, *, method, noise_embed, transform_callback, seed):
-    """The mean forecast of the damped state, ``a_{T+h} = PHI**h * a_T``, in the ``forecast_ssp`` layout."""
-    at = idata["at"].values
-    a_last = at[:, :, -1, :].reshape(-1, at.shape[-1])
-    decay = PHI ** np.arange(1, Z_future.shape[0] + 1)
-    mu = np.einsum("hjk,shk->shj", Z_future, decay[None, :, None] * a_last[:, None, :])
-    dims = ("sample", "time", "series")
-    return xr.Dataset({"forecast_samples": (dims, mu), "mu_samples": (dims, mu)})
+class Damped:
+    """A filter of a user's own, with no base class: AR(1) states through the linear kernels' ``T``.
+
+    It forecasts its mean, ``a_{T+h} = PHI**h * a_T``, in the ``forecast_ssp`` layout, and records its calls.
+    """
+
+    link = "identity"
+
+    def __init__(self) -> None:
+        self.T = jnp.asarray(PHI * np.eye(len(STATES)))
+        self.checked: list[StateSpace] = []
+        self.forecasts: list[dict] = []
+
+    def check(self, ss):
+        self.checked.append(ss)
+
+    def prepare(self, prior):
+        return prior
+
+    def filter(self, ss, y, mask=None):
+        lp, at, Pt, *_ = kalman_filter_1d_st(logp=True, mask=mask, y=y, T=self.T, **_kernel_kwargs(ss))
+        return lp, at, Pt
+
+    def smooth(self, ss, y, mask=None):
+        return kalman_rts_smoother_1d_st(mask=mask, y=y, T=self.T, **_kernel_kwargs(ss))
+
+    def natural(self, a, positivity):
+        return a
+
+    def forecast(self, idata, Z_future, *, method="replay", noise_embed=False, transform_callback=None, seed=0):
+        self.forecasts.append(
+            {"method": method, "noise_embed": noise_embed, "transform_callback": transform_callback, "seed": seed}
+        )
+        at = idata["at"].values
+        a_last = at[:, :, -1, :].reshape(-1, at.shape[-1])
+        decay = PHI ** np.arange(1, Z_future.shape[0] + 1)
+        mu = np.einsum("hjk,shk->shj", Z_future, decay[None, :, None] * a_last[:, None, :])
+        dims = ("sample", "time", "series")
+        return xr.Dataset({"forecast_samples": (dims, mu), "mu_samples": (dims, mu)})
 
 
-def _damped_spec(forecast=_damped_forecast) -> FilterSpec:
-    damped = functools.partial(kalman_filter_1d_st, T=jnp.asarray(PHI * np.eye(len(STATES))))
-    return FilterSpec(fn=damped, link="identity", nonlinear=False, forecast=forecast, name="damped")
+def _kernel_kwargs(ss: StateSpace) -> dict:
+    """The keyword arguments of a multi-series kernel, read from ``ss`` with ``P0`` as a matrix."""
+    return {
+        "a0": ss.a0,
+        "P0": jnp.diag(ss.P0),
+        "Z": ss.Z,
+        "sigma_h": ss.sigma_h,
+        "sigma_q": ss.sigma_q,
+        "positivity": ss.positivity,
+        "a_obs": ss.a_obs,
+        "P_obs": ss.P_obs,
+    }
 
 
 class TestSSPUserFilter:
-    def test_spec_instance_fits_without_touching_filters(self, panel):
-        y, Z = panel
-        before = dict(FILTERS)
-        spec = FilterSpec(fn=kalman_filter_1d_st, link="identity", nonlinear=False, name="mine")
-        by_spec = SSP(_prior(), filter=spec, inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
-        by_name = SSP(_prior(), filter="linear", inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
-        assert FILTERS == before
-        assert by_spec.filter_spec is spec
-        xr.testing.assert_identical(by_spec.idata_, by_name.idata_.assign_attrs(filter="mine"))
-        xr.testing.assert_identical(by_spec.predict(Z[N_STEPS:], seed=2), by_name.predict(Z[N_STEPS:], seed=2))
-
-    def test_spec_forecast_replaces_forecast_ssp(self, panel, monkeypatch):
+    def test_filter_without_a_base_class_fits_and_forecasts(self, panel):
         from bunobee.models.ssp import forecast_ssp
 
         y, Z = panel
-        calls = []
+        damped = Damped()
+        assert Damped.__mro__ == (Damped, object)
+        assert isinstance(damped, Filter)
+        model = SSP(_prior(), filter=damped, inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
+        assert model.filter is damped
+        assert model.idata_.attrs == {"link": "identity", "filter": "Damped", "inference": "MAP"}
+        assert np.isfinite(model.idata_["at"].values).all()
 
-        def recording(idata, Z_future, **kwargs):
-            calls.append(kwargs)
-            return _damped_forecast(idata, Z_future, **kwargs)
-
-        model = SSP(_prior(), filter=_damped_spec(recording), inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
-        assert model.idata_.attrs["filter"] == "damped"
-
-        def _not_called(*args, **kwargs):
-            raise AssertionError("predict must not fall back to forecast_ssp when the spec has a forecast")
-
-        monkeypatch.setattr("bunobee.models.ssp.model.forecast_ssp", _not_called)
         forecast = model.predict(Z[N_STEPS:], method="filter", noise_embed=True, seed=3)
-        assert calls == [{"method": "filter", "noise_embed": True, "transform_callback": None, "seed": 3}]
-        xr.testing.assert_identical(forecast, model._with_time(_damped_forecast(model.idata_, Z[N_STEPS:], **calls[0])))
+        assert damped.forecasts == [{"method": "filter", "noise_embed": True, "transform_callback": None, "seed": 3}]
+        expected = Damped().forecast(model.idata_, Z[N_STEPS:])
+        xr.testing.assert_identical(forecast, model._with_time(expected))
         np.testing.assert_array_equal(forecast.time, N_STEPS + np.arange(HORIZON))
         # The damped mean decays toward zero; the random walk forecast_ssp would run holds the last state.
         random_walk = forecast_ssp(model.idata_, Z[N_STEPS:])
         assert not np.allclose(forecast["mu_samples"].values, random_walk["mu_samples"].values)
+        # The damped fit is not the random-walk one.
+        linear = SSP(_prior(), filter=Linear(), inference=MAP(steps=50)).fit(y[:N_STEPS], Z[:N_STEPS])
+        assert not np.allclose(model.idata_["at"].values, linear.idata_["at"].values)
 
-    def test_name_defaults_to_the_wrapped_function(self):
-        assert FILTERS["ekf"].label == "kalman_filter_1d_ekf_st"
-        assert FILTERS["linear"].label == "kalman_filter_1d_st"
-        partial = functools.partial(kalman_filter_1d_st, T=None)
-        assert FilterSpec(fn=partial, link="identity", nonlinear=False).label == "kalman_filter_1d_st"
+    def test_check_sees_the_fit_state_space(self, panel):
+        y, Z = panel
+        damped = Damped()
+        model = SSP(_prior(), filter=damped, inference=MAP(steps=10)).fit(y[:N_STEPS], Z[:N_STEPS])
+        (ss,) = damped.checked
+        assert isinstance(ss, StateSpace)
+        assert (ss.n_states, ss.n_series, ss.n_steps) == (len(STATES), N_SERIES, N_STEPS)
+        np.testing.assert_array_equal(ss.P0, _prior()["P0"].values)
+        np.testing.assert_array_equal(ss.Z, Z[:N_STEPS])
+        np.testing.assert_allclose(ss.sigma_h, np.std(y[:N_STEPS], axis=0))
+        np.testing.assert_allclose(ss.sigma_q, [0.05, 0.05, 0.05])
+        assert model.is_fitted
 
-    def test_any_link_with_a_forecast(self):
-        spec = FilterSpec(fn=kalman_filter_1d_st, link="damped", nonlinear=False, forecast=_damped_forecast)
-        assert SSP(_prior(), filter=spec).filter_spec is spec
+    def test_built_in_check_rejects_the_fit(self, panel):
+        y, Z = panel
+        prior = _prior().assign(a0=(("state",), np.array([1.0, -0.3, 0.3])))
+        model = SSP(prior, filter=Linear(), inference=MAP(steps=10))
+        with pytest.raises(ValueError, match="negative a0"):
+            model.fit(y[:N_STEPS], Z[:N_STEPS])
+        assert not model.is_fitted
 
-    @pytest.mark.parametrize(
-        ("spec", "match"),
-        [
-            (FilterSpec(fn=kalman_filter_1d_st, link="log", nonlinear=False), "link must be one of"),
-            (FilterSpec(fn="kalman_filter_1d_st", link="identity", nonlinear=False), "fn must be callable"),
-            (
-                FilterSpec(fn=kalman_filter_1d_st, link="identity", nonlinear=False, forecast="replay"),
-                "forecast must be callable",
-            ),
-        ],
-        ids=["unknown_link", "fn", "forecast"],
-    )
-    def test_bad_spec_raises_at_construction(self, spec, match):
-        with pytest.raises(ValueError, match=match):
-            SSP(_prior(), filter=spec)
+    def test_prepare_with_off_diagonal_P0_raises(self):
+        class Correlating(Damped):
+            def prepare(self, prior):
+                P0 = np.full((len(STATES), len(STATES)), 0.01) + np.diag(prior["P0"].values)
+                return prior.assign(P0=(("state", "state_dual"), P0)).assign_coords(state_dual=STATES)
 
-    def test_filter_of_another_type_raises(self):
-        with pytest.raises(TypeError, match="FilterSpec"):
+        with pytest.raises(ValueError, match=r"the prior Correlating\.prepare returned has a full P0"):
+            SSP(_prior(), filter=Correlating())
+
+    def test_filter_missing_a_method_raises(self):
+        class NoForecast:
+            link = "identity"
+            check = prepare = filter = smooth = natural = Damped.check
+
+        with pytest.raises(TypeError, match=r"NoForecast lacks \['forecast'\]"):
+            SSP(_prior(), filter=NoForecast())
+        with pytest.raises(TypeError, match="lacks"):
             SSP(_prior(), filter=kalman_filter_1d_st)
 
 
@@ -724,7 +786,7 @@ def _ensemble_cases(panel, dlt_y):
     return {
         "dlt": (DLT(0.5, 0.5, 0.8, inference=ENSEMBLE_SVI), (dlt_y,), {"horizon": HORIZON}),
         "ssp": (
-            SSP(_prior(), filter="linear", inference=ENSEMBLE_SVI),
+            SSP(_prior(), filter=Linear(), inference=ENSEMBLE_SVI),
             (y[:N_STEPS], Z[:N_STEPS]),
             {"Z_future": Z[N_STEPS:]},
         ),
