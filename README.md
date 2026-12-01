@@ -33,6 +33,11 @@ pip install "jax[cuda12]"
 
 See the [JAX installation guide](https://jax.readthedocs.io/en/latest/installation.html) for the build that matches your hardware.
 
+## Examples
+
+[`examples/`](examples/) is a learning path of short notebooks, one idea each, that runs on a CPU. Its
+[README](examples/README.md) indexes them and explains how to write and run one.
+
 ## Quickstart
 
 ### DLT forecast

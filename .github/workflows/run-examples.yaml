@@ -1,0 +1,45 @@
+name: Run examples
+
+# Executes the example notebooks on demand, e.g. before a release. Never on a PR or a push: CI only checks that the
+# notebooks are stripped. Each notebook runs with the fast sampling sizes of examples/fast_params.yaml injected into
+# its `parameters` cell, and the run fails if any notebook raises.
+on:
+  workflow_dispatch:
+    inputs:
+      notebooks:
+        description: "Notebooks or directories to run, space-separated (default: all of examples/)"
+        required: false
+        default: "examples"
+
+concurrency:
+  group: run-examples-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package with notebook tooling
+        run: pip install -e ".[optim,tune,notebook]" "papermill>=2.6" ipykernel matplotlib
+
+      - name: Execute notebooks
+        env:
+          NOTEBOOKS: ${{ inputs.notebooks }}
+          OUTPUT_DIR: ${{ runner.temp }}/executed
+        # $NOTEBOOKS is split on spaces on purpose: it is a list of paths.
+        run: .github/scripts/run_examples.sh $NOTEBOOKS
+
+      - name: Upload executed notebooks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: executed-examples
+          path: ${{ runner.temp }}/executed
+          if-no-files-found: ignore

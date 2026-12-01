@@ -1,0 +1,8 @@
+# Fast sampling sizes that the run-examples workflow (.github/scripts/run_examples.sh) injects into every notebook's
+# `parameters` cell. papermill defines each name whether or not a notebook uses it, so a notebook takes the ones it
+# needs. Keep them small: the run checks that every notebook executes, not that its fit is good.
+num_warmup: 50
+num_samples: 50
+num_chains: 1
+svi_steps: 200
+num_draws: 50
