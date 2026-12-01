@@ -14,7 +14,7 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | Section | What it covers | Status |
 |---|---|---|
 | `00_start_here/` | A first `fit` and `predict`, and the `(sample, time, series)` forecast layout | 3 notebooks |
-| `01_inference/` | Swapping the inference method: `NUTS`, `SVI`, `MAP`, `SeedEnsemble` | planned ([#231](https://github.com/edwinnglabs/bunobee/issues/231)) |
+| `01_inference/` | Swapping the inference method: `NUTS`, `SVI`, `MAP`, `SeedEnsemble` | 3 notebooks |
 | `02_dlt/` | `DLT`: trend and damping, regressors, the observation family | planned ([#232](https://github.com/edwinnglabs/bunobee/issues/232)) |
 | `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace` and a custom `Filter` | planned ([#233](https://github.com/edwinnglabs/bunobee/issues/233), [#234](https://github.com/edwinnglabs/bunobee/issues/234)) |
 | `04_hierarchical_count/` | `HierarchicalCount`: hierarchies, components and scoring by level | planned ([#235](https://github.com/edwinnglabs/bunobee/issues/235)) |
@@ -29,6 +29,9 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | [`00_start_here/01_first_forecast`](00_start_here/01_first_forecast.ipynb) | Configure, `fit`, `predict`: a first `SSP` forecast and its 90% band | < 1 min |
 | [`00_start_here/02_predict_contract`](00_start_here/02_predict_contract.ipynb) | The `predict` contract of every model: future-only inputs and `horizon`, `in_sample`, and the `time` and `in_sample` coordinates | < 1 min |
 | [`00_start_here/03_working_with_draws`](00_start_here/03_working_with_draws.ipynb) | The `(sample, time, series)` draws, `draw_quantiles`, plotting bands, and summing draws for a total | < 1 min |
+| [`01_inference/01_nuts`](01_inference/01_nuts.ipynb) | `NUTS`'s warmup, samples and chains, r_hat and ESS from `idata_`, and what a too-short warmup looks like | < 1 min |
+| [`01_inference/02_svi_and_map`](01_inference/02_svi_and_map.ipynb) | One `SSP` fitted by `NUTS`, `SVI` and `MAP`: time to fit against the uncertainty of the posterior and the forecast | < 1 min |
+| [`01_inference/03_svi_subsample`](01_inference/03_svi_subsample.ipynb) | `SVI(subsample=k)` on a 2,000-series `HierarchicalCount` panel against a whole-panel fit, scored by level | < 1 min |
 
 When you add a notebook, add a row here in path order.
 
