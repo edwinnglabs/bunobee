@@ -16,7 +16,7 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | `00_start_here/` | A first `fit` and `predict`, and the `(sample, time, series)` forecast layout | 3 notebooks |
 | `01_inference/` | Swapping the inference method: `NUTS`, `SVI`, `MAP`, `SeedEnsemble` | 3 notebooks |
 | `02_dlt/` | `DLT`: trend and damping, regressors, the observation family, the in-sample fit | 4 notebooks |
-| `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace` and a custom `Filter` | 3 notebooks; `StateSpace` and a custom `Filter` planned ([#234](https://github.com/edwinnglabs/bunobee/issues/234)) |
+| `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace`, a custom `Filter`, disclosed states | 6 notebooks |
 | `04_hierarchical_count/` | `HierarchicalCount`: hierarchies, components, count families and the gate, scaling | 4 notebooks |
 | `05_composing/` | Combining the swaps, and what does not swap | planned ([#236](https://github.com/edwinnglabs/bunobee/issues/236)) |
 | `06_case_studies/` | End-to-end fits: the real M5 aggregate panel, and recovering coefficients from a known truth | 2 notebooks |
@@ -39,6 +39,9 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | [`03_ssp/01_priors`](03_ssp/01_priors.ipynb) | The parts of an `SSP` prior on the natural scale, an outside estimate of a state through `a_obs` / `P_obs` and `SspPrior`, the prior on the filter's scale, and `build_forecast_design` | < 1 min |
 | [`03_ssp/02_filters`](03_ssp/02_filters.ipynb) | `filter=EKF()` against `filter=Linear()`: the link each brings, what `sigma_q` means, and how a small positive coefficient's forecast spreads | < 1 min |
 | [`03_ssp/03_smoothing_and_in_sample`](03_ssp/03_smoothing_and_in_sample.ipynb) | Filtered states in `idata_` against smoothed ones from `filter.smooth`, `predict(in_sample=True)`'s smoothed draws, and why a fit does not score a forecast | < 1 min |
+| [`03_ssp/04_state_space`](03_ssp/04_state_space.ipynb) | `StateSpace`'s fields and shapes, the diagonal `P0` and `sigma_q`, its shape errors, one posterior draw rerun by hand, and `jax.vmap` over a batch | < 1 min |
+| [`03_ssp/05_custom_filter`](03_ssp/05_custom_filter.ipynb) | A `Filter` with no base class: a sequential Kalman filter, tested against `Linear`, then fitted, forecast and smoothed through `SSP` | < 1 min |
+| [`03_ssp/06_disclosed_states`](03_ssp/06_disclosed_states.ipynb) | How hard `a_obs` / `P_obs` pull, what a wrong disclosure costs, `extend_states_prior_nearest` / `_smoothed`, `combine_states_priors` | < 1 min |
 | [`04_hierarchical_count/01_hierarchy`](04_hierarchical_count/01_hierarchy.ipynb) | `Hierarchy.from_frame`'s levels, `aggregate_draws` to every level, why you sum the draws and not the quantiles, and `level_scores` | < 1 min |
 | [`04_hierarchical_count/02_components`](04_hierarchical_count/02_components.ipynb) | `Seasonal`, `DayOfMonth`, `Events`, `Fourier`, `Regressor` and `GroupShocks`, their sites in `idata_`, and what `pool_by` buys | < 1 min |
 | [`04_hierarchical_count/03_count_families`](04_hierarchical_count/03_count_families.ipynb) | `NegBin2` against `Poisson` on counts with and without extra variance, and the gate: `stockout_gate` and `gate_future` | < 1 min |
