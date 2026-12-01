@@ -1,0 +1,73 @@
+# Examples
+
+A learning path through bunobee's model classes (`DLT`, `SSP`, `HierarchicalCount`). They share one contract:
+configure, `fit`, `predict`. Three things swap independently: the inference method, the `SSP` filter, and the
+observation family. Each directory below is one step on the path, and each notebook teaches one idea. Every notebook
+runs in 5 minutes or less on a CPU, on synthetic data from `bunobee.datasets`. Only the case studies use real data.
+
+`playground/` is research history. Start here instead.
+
+## Learning path
+
+Work through the sections in order. Each notebook lists the earlier notebooks it builds on under **Prerequisites**.
+
+| Section | What it covers | Status |
+|---|---|---|
+| `00_start_here/` | A first `fit` and `predict`, and the `(sample, time, series)` forecast layout | planned ([#230](https://github.com/edwinnglabs/bunobee/issues/230)) |
+| `01_inference/` | Swapping the inference method: `NUTS`, `SVI`, `MAP`, `SeedEnsemble` | planned ([#231](https://github.com/edwinnglabs/bunobee/issues/231)) |
+| `02_dlt/` | `DLT`: trend and damping, regressors, the observation family | planned ([#232](https://github.com/edwinnglabs/bunobee/issues/232)) |
+| `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace` and a custom `Filter` | planned ([#233](https://github.com/edwinnglabs/bunobee/issues/233), [#234](https://github.com/edwinnglabs/bunobee/issues/234)) |
+| `04_hierarchical_count/` | `HierarchicalCount`: hierarchies, components and scoring by level | planned ([#235](https://github.com/edwinnglabs/bunobee/issues/235)) |
+| `05_composing/` | Combining the swaps, and what does not swap | planned ([#236](https://github.com/edwinnglabs/bunobee/issues/236)) |
+| `06_case_studies/` | End-to-end fits on real data | planned ([#237](https://github.com/edwinnglabs/bunobee/issues/237)) |
+
+## Notebooks
+
+| Notebook | What it teaches | Runtime (CPU) |
+|---|---|---|
+| [`_template.ipynb`](_template.ipynb) | The skeleton every notebook follows; its body is a small `SSP` fit and forecast | < 1 min |
+
+When you add a notebook, add a row here in path order.
+
+## Writing a notebook
+
+Copy [`_template.ipynb`](_template.ipynb) to `examples/<NN_section>/<NN_topic>.ipynb` and keep its sections, in
+order:
+
+1. **Title**, with a sentence or two on the question the notebook answers.
+2. **You'll learn**: three bullets.
+3. **Prerequisites**: relative links to the earlier notebooks it builds on.
+4. **Expected runtime** on a CPU, with the default parameters. Keep it at 5 minutes or less.
+5. **Parameters**: one code cell tagged `parameters` that holds every sampling size. Use the names in
+   [`fast_params.yaml`](fast_params.yaml) (`num_warmup`, `num_samples`, `num_chains`, `svi_steps`, `num_draws`) for
+   the sizes they describe, so the manual run can shrink them. Add a name to that file if a new kind of size needs
+   one.
+6. **Setup**: imports and data. Synthetic data comes from `bunobee.datasets`, not from helpers copied into the
+   notebook.
+7. **Body**: the one idea. A "swap" notebook changes one axis and keeps everything else fixed.
+8. **Try next**: what to change, and the next notebook.
+
+Run the notebook locally before you commit it (see below). Commit it **stripped**. CI's `notebooks` job fails a
+notebook under `examples/` that has outputs or sets `keep_output`. The development section of the
+[top-level README](../README.md#development) sets up the `nbstripout` filter that strips them on commit.
+
+## Running the notebooks
+
+The notebooks do not run on pull requests. The **Run examples** workflow
+([`run-examples.yaml`](../.github/workflows/run-examples.yaml)) runs them on demand, e.g. before a release: start it
+from the Actions tab, or with `gh workflow run run-examples.yaml --ref <branch>`. GitHub lists a manual workflow
+only once it is on the default branch; until then, run the script locally. Its optional `notebooks` input
+takes paths or directories (default `examples`). It runs each notebook with
+[papermill](https://papermill.readthedocs.io), which injects the fast sizes of `fast_params.yaml` after the
+`parameters` cell. The run fails if any notebook raises. The executed copies are uploaded as the `executed-examples`
+artifact.
+
+To do the same locally, from the repo root:
+
+```bash
+pip install -e ".[optim,tune,notebook]" papermill ipykernel matplotlib
+.github/scripts/run_examples.sh                          # every tracked notebook under examples/
+.github/scripts/run_examples.sh examples/_template.ipynb # one notebook, or a directory
+```
+
+A directory runs only the notebooks git tracks, so pass a new notebook by its path.

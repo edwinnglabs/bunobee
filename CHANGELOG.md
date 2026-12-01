@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An `examples/` tree for the learning-path notebooks (#229). `examples/README.md` indexes them and lists the path's
+  sections. `examples/_template.ipynb` is the skeleton every notebook follows, with one `parameters` cell that holds
+  every sampling size. The manual **Run examples** workflow (`run-examples.yaml`, `workflow_dispatch` only) runs every
+  notebook with papermill and injects the fast sizes of `examples/fast_params.yaml`. It fails if any notebook raises.
+  Locally, run `.github/scripts/run_examples.sh`.
 - `bunobee.datasets.make_ssp_panel(...)` and `make_count_panel(...)`, seeded synthetic panels with a known truth for
   the example notebooks (#228). `make_ssp_panel` returns an `SspPanel`: training and forecast `y` / `Z` of series
   sharing a drifting level and positive regressor effects, a matching natural-scale prior that `SSP` takes as it is,
