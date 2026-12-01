@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `bunobee.datasets.make_ssp_panel(...)` and `make_count_panel(...)`, seeded synthetic panels with a known truth for
+  the example notebooks (#228). `make_ssp_panel` returns an `SspPanel`: training and forecast `y` / `Z` of series
+  sharing a drifting level and positive regressor effects, a matching natural-scale prior that `SSP` takes as it is,
+  and the true states, `sigma_h` and `sigma_q`. `make_count_panel` returns a `CountPanel`: negative binomial counts
+  over stores and departments as dated DataFrames, the hierarchy frame `meta` (and `hierarchy`), `weekday` and
+  `promo` covariates for the training and forecast days, and the true log levels, weekday patterns, promotion
+  effects and means. The same seed gives the same panel.
 - `SSP.predict(Z_future, ..., in_sample=True)` puts draws of the training steps in front of the forecast (#215).
   For each posterior draw of `sigma_h` and `sigma_q`, the filter's `smooth` reruns on the training data, and
   `mu_samples` is `Z . natural(at_smooth)`. With `noise_embed=True`, the draw's observation noise

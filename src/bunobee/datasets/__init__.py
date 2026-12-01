@@ -3,6 +3,9 @@
 Data files live alongside this module in ``datasets/data/`` and ship with the installed package
 (see ``[tool.setuptools.package-data]`` in ``pyproject.toml``), so a loader here works the same way
 in a notebook, a script, or a test — no relative path back into the repo required.
+
+Synthetic panels with a known truth come from :mod:`bunobee.datasets.synthetic`: :func:`make_ssp_panel` for ``SSP``
+and :func:`make_count_panel` for ``HierarchicalCount``.
 """
 
 from __future__ import annotations
@@ -10,6 +13,17 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
+
+from bunobee.datasets.synthetic import CountPanel, SspPanel, make_count_panel, make_ssp_panel
+
+__all__ = [
+    "M5_AGGREGATE_PATH",
+    "CountPanel",
+    "SspPanel",
+    "load_m5_aggregate",
+    "make_count_panel",
+    "make_ssp_panel",
+]
 
 _DATA_DIR = Path(__file__).resolve().parent / "data"
 
