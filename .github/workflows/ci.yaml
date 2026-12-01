@@ -4,6 +4,10 @@ name: CI
 # merge runs the suite once instead of twice.
 on:
   pull_request:
+  # The test jobs run on pushes to dev. A push to main runs them through Publish's ``workflow_call``, so main is not
+  # listed here, or a merge would run the suite twice.
+  push:
+    branches: [dev]
   # Lets Publish run this same workflow as a gate before building or publishing.
   workflow_call:
 
@@ -12,17 +16,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Decides whether a PR touches anything the test, accuracy and package jobs depend on. A PR that only edits
-  # examples/, playground/, docs/ or Markdown skips them. That is a job-level ``if:``, not a workflow-level
-  # ``paths-ignore``: a skipped job satisfies the required ``test`` check, a workflow that never starts leaves it
-  # pending. Any other event (Publish's ``workflow_call`` on a push to main) always runs everything.
+  # Decides whether a PR runs the test, accuracy and package jobs. Only a PR into main or dev runs them, and only
+  # when it touches something outside examples/, playground/, docs/ and Markdown; a PR into any other branch (an
+  # epic's feature branch) skips them and is tested when that branch goes to main. That is a job-level ``if:``, not
+  # a workflow-level ``paths-ignore`` or ``branches`` filter: a skipped job satisfies the required ``test`` check, a
+  # workflow that never starts leaves it pending, and the ``notebooks`` check still runs on every PR. Any other
+  # event (a push to dev, Publish's ``workflow_call`` on a push to main) always runs everything.
   changes:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'dev')
         with:
           fetch-depth: 0
 
@@ -34,6 +40,11 @@ jobs:
         run: |
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$BASE_REF" != "main" ] && [ "$BASE_REF" != "dev" ]; then
+            echo "PR into $BASE_REF: tests run only on PRs into main or dev"
+            echo "code=false" | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           # Assigned on its own line so a failed diff fails the job instead of reading as "nothing changed".
