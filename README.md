@@ -413,8 +413,8 @@ fits one with annual and event covariates.
 
 ## Development
 
-Notebooks under `playground/` are committed **without outputs**, so the repo stays small and diffs stay
-readable. Two layers keep that true:
+Notebooks under `examples/` and `playground/` are committed **without outputs**, so the repo stays small
+and diffs stay readable. Two layers keep that true; run both once per clone before committing a notebook:
 
 ```bash
 pip install nbstripout pre-commit
@@ -423,9 +423,14 @@ pre-commit install       # same hook, as a pre-commit safety net
 ```
 
 CI enforces it regardless of local setup: the `notebooks` job runs `nbstripout --verify` on every
-tracked `.ipynb` and caps each notebook at 1.5 MiB. A notebook whose rendered plots *are* the point
-opts out with `"keep_output": true` in its notebook metadata — `ssp_06_multi_series_forecast.ipynb` is
-the only one that does, and the size cap is what keeps that opt-out honest.
+tracked `.ipynb` and caps each notebook at 1.5 MiB. A `playground/` notebook whose rendered plots *are*
+the point opts out with `"keep_output": true` in its notebook metadata and a line in
+`.github/keep_output_notebooks.txt`; the size cap is what keeps that opt-out honest. Notebooks under
+`examples/` can never opt out — CI fails any that sets `keep_output`, allowlisted or not.
+
+A PR that only changes files under `examples/`, `playground/` or `docs/`, or `*.md` files, skips the
+`test`, `accuracy` and `package` jobs (they show as skipped, which still satisfies the required checks);
+the `notebooks` job always runs. Any other change, and every push to `main`, runs the full suite.
 
 ## License
 
