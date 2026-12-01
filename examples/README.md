@@ -18,7 +18,7 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | `02_dlt/` | `DLT`: trend and damping, regressors, the observation family, the in-sample fit | 4 notebooks |
 | `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace`, a custom `Filter`, disclosed states | 6 notebooks |
 | `04_hierarchical_count/` | `HierarchicalCount`: hierarchies, components, count families and the gate, scaling | 4 notebooks |
-| `05_composing/` | Combining the swaps, and what does not swap | planned ([#236](https://github.com/edwinnglabs/bunobee/issues/236)) |
+| `05_composing/` | Combining the swaps, and what does not swap | 1 notebook |
 | `06_case_studies/` | End-to-end fits: the real M5 aggregate panel, and recovering coefficients from a known truth | 2 notebooks |
 
 ## Notebooks
@@ -46,6 +46,7 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | [`04_hierarchical_count/02_components`](04_hierarchical_count/02_components.ipynb) | `Seasonal`, `DayOfMonth`, `Events`, `Fourier`, `Regressor` and `GroupShocks`, their sites in `idata_`, and what `pool_by` buys | < 1 min |
 | [`04_hierarchical_count/03_count_families`](04_hierarchical_count/03_count_families.ipynb) | `NegBin2` against `Poisson` on counts with and without extra variance, and the gate: `stockout_gate` and `gate_future` | < 1 min |
 | [`04_hierarchical_count/04_scaling`](04_hierarchical_count/04_scaling.ipynb) | The default inference, `SVI(subsample=k)` against `MAP` on 5,000 series, and a shared bias that only shows at the top of the hierarchy | < 1 min |
+| [`05_composing/01_swap_matrix`](05_composing/01_swap_matrix.ipynb) | The inference × filter × observation-family grid of `DLT`, `SSP` and `HierarchicalCount`, two swaps on one model, and why the empty cells are empty (`SSP`'s likelihood is its filter's Gaussian one) | < 1 min |
 | [`06_case_studies/01_m5_aggregate`](06_case_studies/01_m5_aggregate.ipynb) | Real data: `DLT` on the weekly M5 total and `HierarchicalCount` on its nine daily series, the coverage of every level by `level_scores`, and the two models' forecasts of the same four weeks | < 1 min |
 | [`06_case_studies/02_coefficient_recovery`](06_case_studies/02_coefficient_recovery.ipynb) | Recovering a drifting level and two drifting coefficients with `SSP(filter=Linear())`, scored against the truth, and what disclosing the coefficients over a few windows with `a_obs` / `P_obs` buys on the other days | ~1 min |
 
