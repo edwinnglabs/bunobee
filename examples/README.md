@@ -16,7 +16,7 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | `00_start_here/` | A first `fit` and `predict`, and the `(sample, time, series)` forecast layout | 3 notebooks |
 | `01_inference/` | Swapping the inference method: `NUTS`, `SVI`, `MAP`, `SeedEnsemble` | 3 notebooks |
 | `02_dlt/` | `DLT`: trend and damping, regressors, the observation family, the in-sample fit | 4 notebooks |
-| `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace` and a custom `Filter` | planned ([#233](https://github.com/edwinnglabs/bunobee/issues/233), [#234](https://github.com/edwinnglabs/bunobee/issues/234)) |
+| `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace` and a custom `Filter` | 3 notebooks; `StateSpace` and a custom `Filter` planned ([#234](https://github.com/edwinnglabs/bunobee/issues/234)) |
 | `04_hierarchical_count/` | `HierarchicalCount`: hierarchies, components, count families and the gate, scaling | 4 notebooks |
 | `05_composing/` | Combining the swaps, and what does not swap | planned ([#236](https://github.com/edwinnglabs/bunobee/issues/236)) |
 | `06_case_studies/` | End-to-end fits on real data | planned ([#237](https://github.com/edwinnglabs/bunobee/issues/237)) |
@@ -36,6 +36,9 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | [`02_dlt/02_regressors`](02_dlt/02_regressors.ipynb) | A `RegressionScheme`'s signs and priors, `covariates_future`, `get_regression_summary`, and a forecast split into trend and regressors | < 1 min |
 | [`02_dlt/03_observation_families`](02_dlt/03_observation_families.ipynb) | `obs=Normal()` against `obs=StudentT()` on a series with and without outliers: `sigma`, `nu`, the coefficient and the forecast band | < 1 min |
 | [`02_dlt/04_in_sample`](02_dlt/04_in_sample.ipynb) | `DLT`'s in-sample one-step-ahead fit, its `mu_samples` and `noise_embed` bands, and residual autocorrelation as a check of `lev_sm` | < 1 min |
+| [`03_ssp/01_priors`](03_ssp/01_priors.ipynb) | The parts of an `SSP` prior on the natural scale, an outside estimate of a state through `a_obs` / `P_obs` and `SspPrior`, the prior on the filter's scale, and `build_forecast_design` | < 1 min |
+| [`03_ssp/02_filters`](03_ssp/02_filters.ipynb) | `filter=EKF()` against `filter=Linear()`: the link each brings, what `sigma_q` means, and how a small positive coefficient's forecast spreads | < 1 min |
+| [`03_ssp/03_smoothing_and_in_sample`](03_ssp/03_smoothing_and_in_sample.ipynb) | Filtered states in `idata_` against smoothed ones from `filter.smooth`, `predict(in_sample=True)`'s smoothed draws, and why a fit does not score a forecast | < 1 min |
 | [`04_hierarchical_count/01_hierarchy`](04_hierarchical_count/01_hierarchy.ipynb) | `Hierarchy.from_frame`'s levels, `aggregate_draws` to every level, why you sum the draws and not the quantiles, and `level_scores` | < 1 min |
 | [`04_hierarchical_count/02_components`](04_hierarchical_count/02_components.ipynb) | `Seasonal`, `DayOfMonth`, `Events`, `Fourier`, `Regressor` and `GroupShocks`, their sites in `idata_`, and what `pool_by` buys | < 1 min |
 | [`04_hierarchical_count/03_count_families`](04_hierarchical_count/03_count_families.ipynb) | `NegBin2` against `Poisson` on counts with and without extra variance, and the gate: `stockout_gate` and `gate_future` | < 1 min |
