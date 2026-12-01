@@ -15,7 +15,7 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 |---|---|---|
 | `00_start_here/` | A first `fit` and `predict`, and the `(sample, time, series)` forecast layout | 3 notebooks |
 | `01_inference/` | Swapping the inference method: `NUTS`, `SVI`, `MAP`, `SeedEnsemble` | 3 notebooks |
-| `02_dlt/` | `DLT`: trend and damping, regressors, the observation family | planned ([#232](https://github.com/edwinnglabs/bunobee/issues/232)) |
+| `02_dlt/` | `DLT`: trend and damping, regressors, the observation family, the in-sample fit | 4 notebooks |
 | `03_ssp/` | `SSP`: priors, filters, smoothing, `StateSpace` and a custom `Filter` | planned ([#233](https://github.com/edwinnglabs/bunobee/issues/233), [#234](https://github.com/edwinnglabs/bunobee/issues/234)) |
 | `04_hierarchical_count/` | `HierarchicalCount`: hierarchies, components and scoring by level | planned ([#235](https://github.com/edwinnglabs/bunobee/issues/235)) |
 | `05_composing/` | Combining the swaps, and what does not swap | planned ([#236](https://github.com/edwinnglabs/bunobee/issues/236)) |
@@ -32,6 +32,10 @@ Work through the sections in order. Each notebook lists the earlier notebooks it
 | [`01_inference/01_nuts`](01_inference/01_nuts.ipynb) | `NUTS`'s warmup, samples and chains, r_hat and ESS from `idata_`, and what a too-short warmup looks like | < 1 min |
 | [`01_inference/02_svi_and_map`](01_inference/02_svi_and_map.ipynb) | One `SSP` fitted by `NUTS`, `SVI` and `MAP`: time to fit against the uncertainty of the posterior and the forecast | < 1 min |
 | [`01_inference/03_svi_subsample`](01_inference/03_svi_subsample.ipynb) | `SVI(subsample=k)` on a 2,000-series `HierarchicalCount` panel against a whole-panel fit, scored by level | < 1 min |
+| [`02_dlt/01_trend_and_damping`](02_dlt/01_trend_and_damping.ipynb) | `DLT`'s `lev_sm`, `slp_sm` and `theta`, the level and slope in `idata_`, and choosing the damping `theta` on held-out steps | < 1 min |
+| [`02_dlt/02_regressors`](02_dlt/02_regressors.ipynb) | A `RegressionScheme`'s signs and priors, `covariates_future`, `get_regression_summary`, and a forecast split into trend and regressors | < 1 min |
+| [`02_dlt/03_observation_families`](02_dlt/03_observation_families.ipynb) | `obs=Normal()` against `obs=StudentT()` on a series with and without outliers: `sigma`, `nu`, the coefficient and the forecast band | < 1 min |
+| [`02_dlt/04_in_sample`](02_dlt/04_in_sample.ipynb) | `DLT`'s in-sample one-step-ahead fit, its `mu_samples` and `noise_embed` bands, and residual autocorrelation as a check of `lev_sm` | < 1 min |
 
 When you add a notebook, add a row here in path order.
 
