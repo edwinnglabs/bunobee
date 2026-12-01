@@ -2,7 +2,8 @@
 
 ``nbstripout --verify`` skips any notebook (or cell) marked ``"keep_output": true`` in its metadata, so a
 one-line metadata edit can commit rendered outputs unnoticed. This script makes every opt-out an explicit,
-reviewed edit to the allowlist file.
+reviewed edit to the allowlist file. Notebooks under ``examples/`` may never opt out, allowlisted or not: they
+are the user-facing guide and stay stripped.
 
 Usage::
 
@@ -11,7 +12,10 @@ Usage::
 
 import json
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+# Notebooks under these top-level directories must stay stripped even if allowlisted.
+STRIPPED_ONLY_DIRS = ("examples",)
 
 
 def read_allowlist(path):
@@ -50,6 +54,23 @@ def keeps_output(path):
     return any(cell.get("metadata", {}).get("keep_output") is True for cell in nb.get("cells", []))
 
 
+def must_stay_stripped(path):
+    """Report whether a notebook lives where no output opt-out is allowed.
+
+    Parameters
+    ----------
+    path : str
+        Repo-relative notebook path, as printed by ``git ls-files``.
+
+    Returns
+    -------
+    bool
+        True if the notebook sits under one of ``STRIPPED_ONLY_DIRS``.
+    """
+    parts = PurePosixPath(path).parts
+    return len(parts) > 1 and parts[0] in STRIPPED_ONLY_DIRS
+
+
 def main(argv):
     """Compare the notebooks that keep outputs against the allowlist.
 
@@ -61,14 +82,19 @@ def main(argv):
     Returns
     -------
     int
-        0 if every opt-out is allowlisted and every allowlist entry exists, otherwise 1.
+        0 if every opt-out is allowlisted and outside ``STRIPPED_ONLY_DIRS`` and every allowlist entry exists,
+        otherwise 1.
     """
     allowlist = read_allowlist(argv[0])
     notebooks = argv[1:]
     opted_out = {nb for nb in notebooks if keeps_output(nb)}
+    forbidden = {nb for nb in opted_out if must_stay_stripped(nb)}
 
     status = 0
-    for nb in sorted(opted_out - allowlist):
+    for nb in sorted(forbidden):
+        print(f"::error file={nb}::keep_output is set, but notebooks under {nb.split('/')[0]}/ must stay stripped")
+        status = 1
+    for nb in sorted(opted_out - allowlist - forbidden):
         print(f"::error file={nb}::keep_output is set but the notebook is not in {argv[0]}")
         status = 1
     for nb in sorted(allowlist - set(notebooks)):

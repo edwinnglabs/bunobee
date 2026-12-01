@@ -12,7 +12,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether a PR touches anything the test, accuracy and package jobs depend on. A PR that only edits
+  # examples/, playground/, docs/ or Markdown skips them. That is a job-level ``if:``, not a workflow-level
+  # ``paths-ignore``: a skipped job satisfies the required ``test`` check, a workflow that never starts leaves it
+  # pending. Any other event (Publish's ``workflow_call`` on a push to main) always runs everything.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+
+      - name: Detect changes outside notebooks and docs
+        id: diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Assigned on its own line so a failed diff fails the job instead of reading as "nothing changed".
+          changed=$(git diff --name-only "origin/${BASE_REF}...HEAD")
+          printf '%s\n' "$changed"
+          if printf '%s\n' "$changed" | grep -qvE '^(examples|playground|docs)/|\.md$'; then
+            code=true
+          else
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +70,8 @@ jobs:
   # Required checks pin the job name ``test``, so the slow tests live in their own job rather
   # than under that name. Together the two jobs cover every test exactly once.
   accuracy:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +104,8 @@ jobs:
       - name: Verify notebooks are stripped
         run: nbstripout --verify $(git ls-files '*.ipynb')
 
-      # --verify skips notebooks marked keep_output, so every opt-out must be allowlisted.
+      # --verify skips notebooks marked keep_output, so every opt-out must be allowlisted, and no
+      # notebook under examples/ may opt out at all.
       - name: Check keep_output allowlist
         run: python .github/scripts/check_keep_output.py .github/keep_output_notebooks.txt $(git ls-files '*.ipynb')
 
@@ -89,6 +128,8 @@ jobs:
           exit $rc
 
   package:
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
